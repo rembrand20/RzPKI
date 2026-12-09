@@ -1,0 +1,187 @@
+#!/usr/bin/env bash
+# RzPKI Root CA - draait in de container rzpki-root (--network=none).
+# Wordt aangestuurd door de host-agent via `podman exec -i rzpki-root rzpki-root <cmd>`.
+#
+#   init            stdin: passphrase           stdout: root-cert (PEM)
+#   sign            stdin: passphrase + CSR     stdout: intermediate-cert (PEM)
+#   crl             stdin: passphrase           stdout: CRL (PEM)
+#   revoke <serial> stdin: passphrase           stdout: CRL (PEM)
+#   cert                                        stdout: root-cert (PEM)
+#   status                                      stdout: JSON
+#
+# Instellingen komen als env-variabelen (ROOT_CN, ROOT_O, ROOT_C, ROOT_DAYS, ROOT_KEY,
+# INTERMEDIATE_DAYS, CRL_DAYS, PUBLISH_BASE_URL, NAME_CONSTRAINTS) en worden bij
+# init vastgelegd in /ca/config.env.
+set -euo pipefail
+umask 077
+CA="${RZPKI_CA_DIR:-/ca}"
+CNF=$CA/openssl.cnf
+KEY=$CA/private/root.key.pem
+CRT=$CA/certs/root.crt.pem
+
+die() { echo "FOUT: $*" >&2; exit 1; }
+log() { echo "$*" >&2; }
+
+read_pass() {
+  IFS= read -r RZPKI_PASS || true
+  [[ ${#RZPKI_PASS} -ge 12 ]] || die "Passphrase ontbreekt of is korter dan 12 tekens"
+  export RZPKI_PASS
+}
+
+load_cfg() {
+  [[ -f $CA/config.env ]] && source $CA/config.env
+  # env van deze aanroep overschrijft opgeslagen waarden
+  ROOT_CN="${ROOT_CN_IN:-${ROOT_CN:-RzPKI Root CA}}"
+  ROOT_O="${ROOT_O_IN:-${ROOT_O:-RzPKI}}"
+  ROOT_C="${ROOT_C_IN:-${ROOT_C:-NL}}"
+  ROOT_DAYS="${ROOT_DAYS_IN:-${ROOT_DAYS:-7300}}"
+  ROOT_KEY="${ROOT_KEY_IN:-${ROOT_KEY:-rsa4096}}"
+  INTERMEDIATE_DAYS="${INTERMEDIATE_DAYS_IN:-${INTERMEDIATE_DAYS:-3650}}"
+  CRL_DAYS="${CRL_DAYS_IN:-${CRL_DAYS:-180}}"
+  PUBLISH_BASE_URL="${PUBLISH_BASE_URL_IN:-${PUBLISH_BASE_URL:-http://pki.example}}"
+  NAME_CONSTRAINTS="${NAME_CONSTRAINTS_IN-${NAME_CONSTRAINTS:-}}"
+}
+
+save_cfg() {
+  cat > $CA/config.env <<EOF
+ROOT_CN='${ROOT_CN//\'/}'
+ROOT_O='${ROOT_O//\'/}'
+ROOT_C='${ROOT_C//\'/}'
+ROOT_DAYS='${ROOT_DAYS}'
+ROOT_KEY='${ROOT_KEY}'
+INTERMEDIATE_DAYS='${INTERMEDIATE_DAYS}'
+CRL_DAYS='${CRL_DAYS}'
+PUBLISH_BASE_URL='${PUBLISH_BASE_URL//\'/}'
+NAME_CONSTRAINTS='${NAME_CONSTRAINTS//\'/}'
+EOF
+}
+
+validate() {
+  [[ "$ROOT_DAYS" =~ ^[0-9]+$ && "$INTERMEDIATE_DAYS" =~ ^[0-9]+$ && "$CRL_DAYS" =~ ^[0-9]+$ ]] || die "Ongeldige geldigheidsduur"
+  [[ "$ROOT_C" =~ ^[A-Z]{2}$ ]] || die "Landcode moet 2 hoofdletters zijn"
+  [[ "$PUBLISH_BASE_URL" =~ ^https?://[A-Za-z0-9.:-]+$ ]] || die "Ongeldige publicatie-URL"
+  local re_nc='^[A-Za-z0-9.,:;/_-]+$' re_name='^[A-Za-z0-9 .()_-]{1,64}$'
+  [[ -z "$NAME_CONSTRAINTS" || "$NAME_CONSTRAINTS" =~ $re_nc ]] || die "Ongeldige name constraints"
+  for v in "$ROOT_CN" "$ROOT_O"; do
+    [[ "$v" =~ $re_name ]] || die "Naam bevat ongeldige tekens: $v"
+  done
+}
+
+write_cnf() {
+  local nc=""
+  [[ -n "$NAME_CONSTRAINTS" ]] && nc="nameConstraints = critical, ${NAME_CONSTRAINTS}"
+  cat > $CNF <<EOF
+[ ca ]
+default_ca = root_ca
+[ root_ca ]
+dir               = $CA
+new_certs_dir     = \$dir/newcerts
+database          = \$dir/index.txt
+serial            = \$dir/serial
+crlnumber         = \$dir/crlnumber
+private_key       = $KEY
+certificate       = $CRT
+default_md        = sha384
+default_crl_days  = $CRL_DAYS
+policy            = policy_loose
+unique_subject    = no
+copy_extensions   = none
+[ policy_loose ]
+countryName             = optional
+organizationName        = optional
+organizationalUnitName  = optional
+commonName              = supplied
+[ req ]
+distinguished_name  = req_dn
+string_mask         = utf8only
+default_md          = sha384
+prompt              = no
+[ req_dn ]
+C  = $ROOT_C
+O  = $ROOT_O
+CN = $ROOT_CN
+[ v3_root ]
+subjectKeyIdentifier   = hash
+authorityKeyIdentifier = keyid:always
+basicConstraints       = critical, CA:true
+keyUsage               = critical, keyCertSign, cRLSign
+[ v3_intermediate ]
+subjectKeyIdentifier   = hash
+authorityKeyIdentifier = keyid:always
+basicConstraints       = critical, CA:true, pathlen:0
+keyUsage               = critical, digitalSignature, keyCertSign, cRLSign
+crlDistributionPoints  = URI:${PUBLISH_BASE_URL}/crl/root.crl
+authorityInfoAccess    = caIssuers;URI:${PUBLISH_BASE_URL}/ca/root.crt
+$nc
+[ crl_ext ]
+authorityKeyIdentifier = keyid:always
+EOF
+}
+
+gen_crl() {
+  openssl ca -config $CNF -gencrl -passin env:RZPKI_PASS -crlexts crl_ext -out $CA/crl.pem 2>/dev/null \
+    || die "CRL maken mislukt (verkeerde passphrase?)"
+  cat $CA/crl.pem
+}
+
+check_pass() {
+  openssl pkey -in $KEY -passin env:RZPKI_PASS -noout 2>/dev/null || die "Onjuiste root-passphrase"
+}
+
+cmd="${1:-}"
+case "$cmd" in
+  init)
+    [[ -f $KEY ]] && die "Root bestaat al"
+    load_cfg; validate; read_pass
+    mkdir -p $CA/{certs,newcerts,private}; chmod 700 $CA/private
+    : > $CA/index.txt; openssl rand -hex 16 > $CA/serial; echo 1000 > $CA/crlnumber
+    save_cfg; write_cnf
+    log "Root-sleutel genereren ($ROOT_KEY)..."
+    case "$ROOT_KEY" in
+      rsa4096) openssl genpkey -quiet -algorithm RSA -pkeyopt rsa_keygen_bits:4096 -aes-256-cbc -pass env:RZPKI_PASS -out $KEY ;;
+      ec384)   openssl genpkey -quiet -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -aes-256-cbc -pass env:RZPKI_PASS -out $KEY ;;
+      *) die "Onbekend sleuteltype $ROOT_KEY" ;;
+    esac
+    chmod 400 $KEY
+    openssl req -config $CNF -key $KEY -passin env:RZPKI_PASS -new -x509 -days "$ROOT_DAYS" -extensions v3_root -out $CRT
+    gen_crl >/dev/null
+    log "Root aangemaakt: $(openssl x509 -in $CRT -noout -subject)"
+    cat $CRT ;;
+  sign)
+    [[ -f $KEY ]] || die "Root is nog niet geïnstalleerd"
+    load_cfg; validate; read_pass; check_pass; save_cfg; write_cnf
+    csr=$(mktemp); out=$(mktemp)
+    cat > "$csr"
+    openssl req -in "$csr" -noout -verify 2>/dev/null || die "Ongeldige CSR"
+    log "Tekenen: $(openssl req -in "$csr" -noout -subject)"
+    openssl ca -config $CNF -batch -passin env:RZPKI_PASS -extensions v3_intermediate -days "$INTERMEDIATE_DAYS" \
+      -notext -in "$csr" -out "$out" 2>/dev/null || die "Tekenen mislukt"
+    openssl verify -CAfile $CRT "$out" >&2
+    gen_crl >/dev/null
+    cat "$out"; rm -f "$csr" "$out" ;;
+  crl)
+    [[ -f $KEY ]] || die "Root is nog niet geïnstalleerd"
+    load_cfg; read_pass; check_pass; write_cnf; gen_crl ;;
+  revoke)
+    serial="${2:-}"; [[ "$serial" =~ ^[0-9A-Fa-f]+$ ]] || die "Geef serial (hex)"
+    load_cfg; read_pass; check_pass; write_cnf
+    f="$CA/newcerts/${serial^^}.pem"; [[ -f $f ]] || die "Serial $serial niet gevonden"
+    openssl ca -config $CNF -passin env:RZPKI_PASS -revoke "$f" -crl_reason keyCompromise >&2
+    gen_crl ;;
+  cert)
+    [[ -f $CRT ]] || die "Root is nog niet geïnstalleerd"; cat $CRT ;;
+  status)
+    if [[ -f $CRT ]]; then
+      load_cfg
+      subj=$(openssl x509 -in $CRT -noout -subject -nameopt RFC2253 | sed 's/^subject=//')
+      end=$(openssl x509 -in $CRT -noout -enddate | cut -d= -f2)
+      fp=$(openssl x509 -in $CRT -noout -fingerprint -sha256 | cut -d= -f2)
+      crlnext=$(openssl crl -in $CA/crl.pem -noout -nextupdate 2>/dev/null | cut -d= -f2 || true)
+      issued=$(grep -c . $CA/index.txt || true)
+      printf '{"installed":true,"subject":"%s","not_after":"%s","sha256":"%s","crl_next_update":"%s","issued":%s}\n' \
+        "$subj" "$end" "$fp" "$crlnext" "${issued:-0}"
+    else
+      echo '{"installed":false}'
+    fi ;;
+  *) sed -n '2,13p' "$0" >&2; exit 1 ;;
+esac

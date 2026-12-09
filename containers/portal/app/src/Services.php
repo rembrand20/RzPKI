@@ -1,0 +1,403 @@
+<?php
+declare(strict_types=1);
+
+namespace RzPKI;
+
+/** Overzicht van alle certificaten uit de step-ca database (incl. ACME). */
+final class Certs
+{
+    private static function db(): string
+    {
+        return preg_replace('/[^a-z0-9_]/i', '', getenv('STEPCA_DB') ?: 'stepca');
+    }
+
+    public static function all(): array
+    {
+        $db = self::db();
+        try {
+            $rows = App::$db->query("SELECT nkey, nvalue FROM `$db`.x509_certs")->fetchAll();
+            $data = App::$db->query("SELECT nkey, nvalue FROM `$db`.x509_certs_data")->fetchAll(\PDO::FETCH_KEY_PAIR);
+            $rev = App::$db->query("SELECT nkey, nvalue FROM `$db`.revoked_x509_certs")->fetchAll(\PDO::FETCH_KEY_PAIR);
+        } catch (\PDOException $e) {
+            return []; // intermediate nog niet geïnstalleerd
+        }
+        $out = [];
+        foreach ($rows as $r) {
+            $pem = Crypto::derToPem($r['nvalue']);
+            $x = @openssl_x509_parse($pem);
+            if (!$x) {
+                continue;
+            }
+            $d = json_decode($data[$r['nkey']] ?? '{}', true) ?: [];
+            $rv = isset($rev[$r['nkey']]) ? json_decode($rev[$r['nkey']], true) : null;
+            $status = $rv ? 'revoked' : ($x['validTo_time_t'] < time() ? 'expired' : 'valid');
+            $out[] = [
+                'serial_dec' => $r['nkey'],
+                'serial_hex' => Crypto::decToHex($r['nkey']),
+                'cn' => $x['subject']['CN'] ?? ($x['name'] ?? ''),
+                'san' => $x['extensions']['subjectAltName'] ?? '',
+                'eku' => $x['extensions']['extendedKeyUsage'] ?? '',
+                'not_before' => $x['validFrom_time_t'],
+                'not_after' => $x['validTo_time_t'],
+                'provisioner' => $d['provisioner']['name'] ?? '',
+                'status' => $status,
+                'revoked_at' => $rv ? strtotime($rv['RevokedAt'] ?? '') : null,
+                'revoke_reason' => $rv['Reason'] ?? '',
+                'pem' => $pem,
+            ];
+        }
+        usort($out, fn($a, $b) => $b['not_before'] <=> $a['not_before']);
+        return $out;
+    }
+
+    public static function find(string $hex): ?array
+    {
+        $hex = strtolower(ltrim($hex, '0'));
+        foreach (self::all() as $c) {
+            if ($c['serial_hex'] === $hex) {
+                return $c;
+            }
+        }
+        return null;
+    }
+}
+
+/** Certificaataanvragen (portal + API) en goedkeuringsflow. */
+final class Requests
+{
+    public const KINDS = [
+        'web' => 'Webserver / TLS-server (SAN)',
+        'client' => 'Client (mTLS, VPN)',
+        'code' => 'Code signing (PowerShell / Authenticode)',
+    ];
+
+    public static function create(string $kind, string $csrPem, ?string $keyFile, string $requester, string $source,
+                                  string $note = '', bool $autoApprove = false): int
+    {
+        if (!isset(self::KINDS[$kind])) {
+            throw new HttpError(400, 'Onbekend certificaattype');
+        }
+        $info = Crypto::csrInfo($csrPem);
+        $flat = Crypto::flatSans($info['sans']);
+        if ($info['cn'] === '' && !$flat) {
+            throw new HttpError(400, 'De CSR heeft geen Common Name en geen SAN.');
+        }
+        if ($kind === 'web' && !$info['sans']['dns'] && !$info['sans']['ip']) {
+            throw new HttpError(400, 'Een webcertificaat heeft minimaal één DNS-naam of IP als SAN nodig.');
+        }
+        if (App::setting('ica_installed') !== '1') {
+            throw new HttpError(409, 'De intermediate CA is nog niet geïnstalleerd.');
+        }
+        App::$db->prepare('INSERT INTO requests(kind, cn, sans, csr, key_file, requester, source, status, note, created_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?)')->execute([$kind, $info['cn'] ?: $flat[0], json_encode($info['sans']),
+            $info['pem'], $keyFile, $requester, $source, 'pending', mb_substr($note, 0, 500), time()]);
+        $id = (int)App::$db->lastInsertId();
+        App::audit('request_created', "#$id $kind {$info['cn']} via $source", $requester);
+        if ($autoApprove) {
+            self::approve($id, $requester . ' (auto)', true);
+        }
+        return $id;
+    }
+
+    public static function get(int $id): ?array
+    {
+        $st = App::$db->prepare('SELECT * FROM requests WHERE id = ?');
+        $st->execute([$id]);
+        $r = $st->fetch();
+        if ($r) {
+            $r['sans'] = json_decode($r['sans'] ?: '{}', true) ?: ['dns' => [], 'ip' => [], 'email' => []];
+        }
+        return $r ?: null;
+    }
+
+    public static function list(?string $requester = null, ?string $status = null, int $limit = 300): array
+    {
+        $sql = 'SELECT * FROM requests WHERE 1=1';
+        $args = [];
+        if ($requester) {
+            $sql .= ' AND requester = ?';
+            $args[] = $requester;
+        }
+        if ($status) {
+            $sql .= ' AND status = ?';
+            $args[] = $status;
+        }
+        $st = App::$db->prepare($sql . ' ORDER BY id DESC LIMIT ' . (int)$limit);
+        $st->execute($args);
+        return array_map(function ($r) {
+            $r['sans'] = json_decode($r['sans'] ?: '{}', true) ?: [];
+            return $r;
+        }, $st->fetchAll());
+    }
+
+    public static function approve(int $id, string $by, bool $auto = false): array
+    {
+        $r = self::get($id);
+        if (!$r || $r['status'] !== 'pending') {
+            throw new HttpError(409, 'Aanvraag bestaat niet of is niet meer pending.');
+        }
+        $byUser = explode(' ', $by)[0];
+        if (!$auto && $r['requester'] === $byUser && App::setting('allow_self_approve') !== '1') {
+            throw new HttpError(403, 'Vier-ogenprincipe: je kunt je eigen aanvraag niet goedkeuren.');
+        }
+        try {
+            $res = App::stepCa()->sign($r['kind'], $r['csr'], $r['cn'], Crypto::flatSans($r['sans']));
+        } catch (\Throwable $e) {
+            App::$db->prepare('UPDATE requests SET error = ? WHERE id = ?')->execute([$e->getMessage(), $id]);
+            throw new HttpError(502, 'Tekenen mislukt: ' . $e->getMessage());
+        }
+        $info = Crypto::certInfo($res['crt']);
+        $chain = implode('', array_map(fn($p) => trim($p) . "\n", array_slice($res['chain'], 1)));
+        App::$db->prepare('UPDATE requests SET status = ?, serial_hex = ?, cert_pem = ?, chain_pem = ?, decided_by = ?,
+            decided_at = ?, error = NULL WHERE id = ?')->execute(['issued', $info['serial_hex'], $res['crt'], $chain, $by, time(), $id]);
+        App::audit('request_approved', "#$id {$r['cn']} serial {$info['serial_hex']}", $byUser);
+        return self::get($id);
+    }
+
+    public static function reject(int $id, string $by, string $reason = ''): void
+    {
+        $r = self::get($id);
+        if (!$r || $r['status'] !== 'pending') {
+            throw new HttpError(409, 'Aanvraag is niet meer pending.');
+        }
+        App::$db->prepare('UPDATE requests SET status = ?, decided_by = ?, decided_at = ?, error = ? WHERE id = ?')
+            ->execute(['rejected', $by, time(), $reason ?: null, $id]);
+        App::audit('request_rejected', "#$id {$r['cn']} $reason", $by);
+    }
+
+    public static function fullchain(array $r): string
+    {
+        return trim((string)$r['cert_pem']) . "\n" . (string)$r['chain_pem'];
+    }
+}
+
+/** Installatie en beheer van root en intermediate via de host-agent. */
+final class Pki
+{
+    public static function writePublic(string $name, string $content): void
+    {
+        $f = App::$data . "/public/$name";
+        file_put_contents($f . '.tmp', $content);
+        rename($f . '.tmp', $f);
+    }
+
+    public static function publicFile(string $name): ?string
+    {
+        $f = App::$data . "/public/$name";
+        return is_file($f) ? (string)file_get_contents($f) : null;
+    }
+
+    private static function rootParams(string $pass): array
+    {
+        $s = App::settings();
+        return [
+            'passphrase' => $pass, 'cn' => $s['root_cn'], 'o' => $s['org'], 'c' => strtoupper($s['country']),
+            'days' => (int)$s['root_days'], 'key_type' => $s['root_key'], 'intermediate_days' => (int)$s['ica_days'],
+            'crl_days' => (int)$s['root_crl_days'], 'publish_base_url' => App::publishBase(),
+            'name_constraints' => $s['name_constraints'],
+        ];
+    }
+
+    private static function storeCrl(string $crlPem): void
+    {
+        $der = base64_decode(preg_replace('/-----[A-Z0-9 ]+-----|\s/', '', $crlPem));
+        self::writePublic('root.crl', $der);
+    }
+
+    public static function installRoot(string $pass): void
+    {
+        $res = App::agent()->call('root/install', self::rootParams($pass));
+        $cert = $res['cert'];
+        self::writePublic('root.crt.pem', $cert);
+        self::writePublic('root.crt', Crypto::pemToDer($cert));
+        App::saveSettings(['root_installed' => '1', 'root_pem' => $cert]);
+        $crl = App::agent()->call('root/crl', ['passphrase' => $pass]);
+        self::storeCrl($crl['crl']);
+        App::audit('root_installed', Crypto::certInfo($cert)['sha256']);
+    }
+
+    public static function renewRootCrl(string $pass): void
+    {
+        $crl = App::agent()->call('root/crl', ['passphrase' => $pass]);
+        self::storeCrl($crl['crl']);
+        App::audit('root_crl_renewed');
+    }
+
+    /** @param callable(string):void $step voortgangsmelding */
+    public static function installIntermediate(string $pass, callable $step): void
+    {
+        $s = App::settings();
+        if ($s['root_installed'] !== '1') {
+            throw new HttpError(409, 'Installeer eerst de root CA.');
+        }
+        $agent = App::agent();
+        $step('Sleutel en CSR voor de intermediate maken');
+        $csr = $agent->call('ca/prepare', ['cn' => $s['ica_cn'], 'key_type' => $s['ica_key']])['csr'];
+
+        $step('Root CA tijdelijk starten en de intermediate laten tekenen');
+        $ica = $agent->call('root/sign', self::rootParams($pass) + ['csr' => $csr])['cert'];
+        $crl = $agent->call('root/crl', ['passphrase' => $pass])['crl'];
+        self::storeCrl($crl);
+
+        $step('Provisioners, templates en ca.json genereren');
+        $ca = App::stepCa();
+        $jwks = [];
+        foreach (array_keys(StepCa::PROVISIONERS) as $kind) {
+            $jwks[$kind] = $ca->createProvisionerKey($kind);
+        }
+        $root = $s['root_pem'];
+        self::writePublic('root.crt.pem', $root);
+        self::writePublic('intermediate.crt.pem', $ica);
+        self::writePublic('intermediate.crt', Crypto::pemToDer($ica));
+        self::writePublic('chain.pem', trim($ica) . "\n" . trim($root) . "\n");
+
+        $step('step-ca installeren en starten');
+        $agent->call('ca/install', [
+            'ca_json' => StepCa::caJson($s, $jwks),
+            'templates' => StepCa::templates($s['org'], App::publishBase() . '/crl/ica.crl'),
+            'root_pem' => $root, 'intermediate_pem' => $ica,
+        ]);
+        App::saveSettings(['ica_installed' => '1', 'ica_pem' => $ica]);
+        App::audit('intermediate_installed', Crypto::certInfo($ica)['sha256']);
+
+        $step('TLS-certificaat voor het portal uitgeven');
+        self::issuePortalCert();
+    }
+
+    public static function issuePortalCert(): void
+    {
+        $fqdn = App::setting('fqdn');
+        $key = Crypto::genKey('ec256');
+        $sans = ['dns' => [$fqdn], 'ip' => [], 'email' => []];
+        $csr = Crypto::buildCsr($key, $fqdn, App::setting('org'), $sans);
+        $res = App::stepCa()->sign('web', $csr, $fqdn, [$fqdn]);
+        openssl_pkey_export($key, $keyPem);
+        $tls = App::$data . '/tls';
+        file_put_contents("$tls/portal.key.new", $keyPem);
+        chmod("$tls/portal.key.new", 0600);
+        file_put_contents("$tls/portal.crt.new", trim($res['crt']) . "\n" . self::publicFile('intermediate.crt.pem'));
+        rename("$tls/portal.key.new", "$tls/portal.key");
+        rename("$tls/portal.crt.new", "$tls/portal.crt");
+        App::saveSettings(['portal_cert_expires' => (string)Crypto::certInfo($res['crt'])['not_after']]);
+        try {
+            App::agent()->call('portal/reload', []);
+        } catch (\Throwable) {
+            // herlaadt bij volgende herstart
+        }
+        App::audit('portal_cert_issued', $fqdn);
+    }
+
+    /** Intermediate-CRL van step-ca, 1 uur gecached. */
+    public static function icaCrl(): ?string
+    {
+        $cache = App::$data . '/cache/ica.crl';
+        if (is_file($cache) && filemtime($cache) > time() - 3600) {
+            return (string)file_get_contents($cache);
+        }
+        $ch = curl_init((getenv('CA_URL') ?: 'https://rzpki-ca:9000') . '/1.0/crl');
+        curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 10,
+            CURLOPT_CAINFO => App::$data . '/public/root.crt.pem']);
+        $res = curl_exec($ch);
+        $code = curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+        curl_close($ch);
+        if ($res !== false && $code === 200) {
+            file_put_contents($cache, $res);
+            return $res;
+        }
+        return is_file($cache) ? (string)file_get_contents($cache) : null;
+    }
+
+    public static function rootCrlInfo(): ?array
+    {
+        $der = self::publicFile('root.crl');
+        if (!$der) {
+            return null;
+        }
+        $p = proc_open(['openssl', 'crl', '-inform', 'DER', '-noout', '-nextupdate', '-lastupdate'],
+            [['pipe', 'r'], ['pipe', 'w'], ['pipe', 'w']], $pipes);
+        fwrite($pipes[0], $der);
+        fclose($pipes[0]);
+        $out = stream_get_contents($pipes[1]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        proc_close($p);
+        preg_match('/nextUpdate=(.+)/', (string)$out, $n);
+        preg_match('/lastUpdate=(.+)/', (string)$out, $l);
+        $next = isset($n[1]) ? strtotime(trim($n[1])) : null;
+        return ['next' => $next, 'last' => isset($l[1]) ? strtotime(trim($l[1])) : null, 'days' => days_left($next)];
+    }
+}
+
+/** GPG-sleutels en RPM-signing (OpenPGP, geen X.509). */
+final class Gpg
+{
+    private static function home(): string
+    {
+        $h = App::$data . '/gnupg';
+        if (!is_dir($h)) {
+            mkdir($h, 0700, true);
+        }
+        return $h;
+    }
+
+    private static function run(array $cmd, string $stdin = ''): string
+    {
+        $p = proc_open($cmd, [['pipe', 'r'], ['pipe', 'w'], ['pipe', 'w']], $pipes, null, ['GNUPGHOME' => self::home(), 'HOME' => self::home()]);
+        fwrite($pipes[0], $stdin);
+        fclose($pipes[0]);
+        $out = stream_get_contents($pipes[1]);
+        $err = stream_get_contents($pipes[2]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        if (proc_close($p) !== 0) {
+            throw new HttpError(500, 'GPG-fout: ' . trim(substr((string)$err, -400)));
+        }
+        return (string)$out;
+    }
+
+    public static function keys(): array
+    {
+        $out = self::run(['gpg', '--batch', '--with-colons', '--fingerprint', '--list-secret-keys']);
+        $keys = [];
+        $cur = null;
+        foreach (explode("\n", $out) as $line) {
+            $f = explode(':', $line);
+            if ($f[0] === 'sec') {
+                $keys[] = ['bits' => $f[2], 'created' => (int)$f[5], 'expires' => (int)$f[6], 'uids' => [], 'fpr' => ''];
+                $cur = count($keys) - 1;
+            } elseif ($f[0] === 'fpr' && $cur !== null && $keys[$cur]['fpr'] === '') {
+                $keys[$cur]['fpr'] = $f[9];
+            } elseif ($f[0] === 'uid' && $cur !== null) {
+                $keys[$cur]['uids'][] = $f[9];
+            }
+        }
+        return $keys;
+    }
+
+    public static function generate(string $name, string $email, int $years): void
+    {
+        if (!preg_match('/^[A-Za-z0-9 ._()-]{2,64}$/', $name) || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            throw new HttpError(400, 'Ongeldige naam of e-mail');
+        }
+        $years = max(1, min($years, 10));
+        self::run(['gpg', '--batch', '--gen-key'], "Key-Type: RSA\nKey-Length: 4096\nKey-Usage: sign\nName-Real: $name\n"
+            . "Name-Email: $email\nExpire-Date: {$years}y\n%no-protection\n%commit\n");
+    }
+
+    public static function publicKey(string $fpr): string
+    {
+        if (!preg_match('/^[A-F0-9]{40}$/', $fpr)) {
+            throw new HttpError(400, 'Ongeldige fingerprint');
+        }
+        return self::run(['gpg', '--batch', '--armor', '--export', $fpr]);
+    }
+
+    public static function signRpm(string $tmpFile, string $fpr): void
+    {
+        if (!preg_match('/^[A-F0-9]{40}$/', $fpr)) {
+            throw new HttpError(400, 'Ongeldige fingerprint');
+        }
+        self::run(['rpmsign', '--define', "_gpg_name $fpr", '--define', '_gpg_path ' . self::home(),
+            '--define', '_gpg_sign_cmd_extra_args --batch --pinentry-mode loopback', '--addsign', $tmpFile]);
+    }
+}

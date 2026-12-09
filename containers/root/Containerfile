@@ -1,0 +1,7 @@
+FROM quay.io/rockylinux/rockylinux:9-minimal
+RUN microdnf -y install openssl && microdnf clean all
+COPY rzpki-root /usr/local/bin/rzpki-root
+RUN chmod 755 /usr/local/bin/rzpki-root && mkdir -p /ca && chmod 700 /ca
+VOLUME /ca
+# De container doet niets zelf; de agent voert commando's uit via `podman exec`.
+CMD ["sleep", "infinity"]

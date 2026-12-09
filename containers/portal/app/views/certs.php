@@ -1,0 +1,18 @@
+<?php namespace RzPKI; $title = 'Certificaten'; ?>
+<h1>Uitgegeven certificaten</h1>
+<form class="card row end" method="get">
+  <div><label>Zoeken</label><input type="text" name="q" value="<?= e($q) ?>" placeholder="naam, SAN of serial"></div>
+  <div><label>Status</label><select name="status">
+  <?php foreach (['valid' => 'Geldig', 'revoked' => 'Ingetrokken', 'expired' => 'Verlopen', '' => 'Alle'] as $v => $l): ?>
+    <option value="<?= $v ?>" <?= $status === $v ? 'selected' : '' ?>><?= $l ?></option><?php endforeach; ?></select></div>
+  <div><button>Filter</button></div>
+</form>
+<div class="card tbl"><table>
+<tr><th>Naam</th><th>SAN</th><th>Bron</th><th>Status</th><th>Verloopt</th></tr>
+<?php foreach ($certs as $c): $d = days_left($c['not_after']); ?>
+<tr><td><a href="/certs/<?= e($c['serial_hex']) ?>"><?= e($c['cn']) ?></a><div class="small mono mute"><?= e($c['serial_hex']) ?></div></td>
+<td class="small"><?= e($c['san']) ?></td><td class="small"><?= e($c['provisioner']) ?></td>
+<td><?= status_pill($c['status']) ?></td>
+<td class="small"><?= fmt_ts($c['not_after'], false) ?><?php if ($c['status'] === 'valid' && $d <= 30): ?> <span class="pill p-warn"><?= $d ?> d</span><?php endif; ?></td></tr>
+<?php endforeach; if (!$certs): ?><tr><td colspan="5" class="mute">Geen certificaten gevonden</td></tr><?php endif; ?>
+</table></div>

@@ -1,0 +1,718 @@
+<?php
+declare(strict_types=1);
+
+namespace RzPKI;
+
+require __DIR__ . '/../src/App.php';
+require __DIR__ . '/../src/Agent.php';
+require __DIR__ . '/../src/StepCa.php';
+require __DIR__ . '/../src/Crypto.php';
+require __DIR__ . '/../src/Services.php';
+require __DIR__ . '/../views/_ui.php';
+
+$method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
+$path = rtrim(parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?: '/', '/') ?: '/';
+$isApi = str_starts_with($path, '/api/');
+
+function post(string $k, string $def = ''): string
+{
+    $v = $_POST[$k] ?? $def;
+    return is_string($v) ? trim($v) : $def;
+}
+
+function redirect(string $to): never
+{
+    header('Location: ' . $to, true, 303);
+    exit;
+}
+
+/** Routes: [methode, regex, handler] */
+$routes = [];
+function route(string $m, string $pattern, callable $h): void
+{
+    global $routes;
+    $routes[] = [$m, '#^' . $pattern . '$#', $h];
+}
+
+// ====================================================================== publiek
+$publicFiles = [
+    '/ca/root.crt' => ['root.crt', 'application/pkix-cert'],
+    '/ca/root.pem' => ['root.crt.pem', 'application/x-pem-file'],
+    '/ca/intermediate.crt' => ['intermediate.crt', 'application/pkix-cert'],
+    '/ca/intermediate.pem' => ['intermediate.crt.pem', 'application/x-pem-file'],
+    '/ca/chain.pem' => ['chain.pem', 'application/x-pem-file'],
+    '/crl/root.crl' => ['root.crl', 'application/pkix-crl'],
+];
+foreach ($publicFiles as $p => [$file, $mime]) {
+    route('GET', preg_quote($p), function () use ($file, $mime, $p) {
+        $c = Pki::publicFile($file);
+        if ($c === null) {
+            throw new HttpError(404, 'Nog niet beschikbaar');
+        }
+        header('Cache-Control: public, max-age=3600');
+        App::download($c, basename($p), $mime);
+    });
+}
+route('GET', '/crl/ica\.crl', function () {
+    $c = Pki::icaCrl();
+    if ($c === null) {
+        throw new HttpError(404, 'CRL niet beschikbaar');
+    }
+    header('Cache-Control: public, max-age=3600');
+    App::download($c, 'ica.crl', 'application/pkix-crl');
+});
+route('GET', '/healthz', fn() => App::json(['ok' => true]));
+
+// ====================================================================== eerste setup & login
+route('GET', '/setup', function () {
+    if (App::userCount() > 0) {
+        redirect('/');
+    }
+    App::view('setup');
+});
+route('POST', '/setup', function () {
+    App::checkCsrf();
+    if (App::userCount() > 0) {
+        redirect('/');
+    }
+    $u = strtolower(post('username'));
+    if (!preg_match('/^[a-z0-9._-]{3,32}$/', $u)) {
+        App::flash('Gebruikersnaam: 3-32 tekens (a-z 0-9 . _ -)', 'err');
+    } elseif (post('password') !== post('password2')) {
+        App::flash('Wachtwoorden komen niet overeen', 'err');
+    } elseif ($p = App::pwProblem(post('password'))) {
+        App::flash($p, 'err');
+    } else {
+        App::createUser($u, post('fullname'), post('email'), 'admin', post('password'));
+        session_regenerate_id(true);
+        $_SESSION['user'] = $u;
+        App::audit('setup_admin_created', '', $u);
+        App::flash('Beheerder aangemaakt. Vul nu de PKI-instellingen in.');
+        redirect('/settings');
+    }
+    redirect('/setup');
+});
+route('GET', '/login', function () {
+    if (App::userCount() === 0) {
+        redirect('/setup');
+    }
+    App::view('login', ['next' => $_GET['next'] ?? '/']);
+});
+route('POST', '/login', function () {
+    App::checkCsrf();
+    $ip = $_SERVER['REMOTE_ADDR'] ?? '';
+    $fails = $_SESSION['fails'] ?? [];
+    $fails = array_filter($fails, fn($t) => $t > time() - 300);
+    if (count($fails) >= 8) {
+        App::flash('Te veel mislukte pogingen, wacht 5 minuten.', 'err');
+        redirect('/login');
+    }
+    $u = App::getUser(strtolower(post('username')));
+    if (!$u || !$u['active'] || !password_verify(post('password'), $u['pwhash'])) {
+        $fails[] = time();
+        $_SESSION['fails'] = $fails;
+        App::audit('login_failed', $ip, post('username'));
+        App::flash('Onjuiste gebruikersnaam of wachtwoord', 'err');
+        redirect('/login');
+    }
+    session_regenerate_id(true);
+    $_SESSION = ['user' => $u['username']];
+    App::audit('login', $ip, $u['username']);
+    $next = post('next', '/');
+    redirect(str_starts_with($next, '/') && !str_starts_with($next, '//') ? $next : '/');
+});
+route('GET', '/logout', function () {
+    session_destroy();
+    redirect('/login');
+});
+route('GET', '/account', function () {
+    App::require();
+    App::view('account');
+});
+route('POST', '/account', function () {
+    App::checkCsrf();
+    $u = App::require();
+    if (!password_verify(post('current'), $u['pwhash'])) {
+        App::flash('Huidig wachtwoord klopt niet', 'err');
+    } elseif (post('new') !== post('new2')) {
+        App::flash('Nieuwe wachtwoorden komen niet overeen', 'err');
+    } elseif ($p = App::pwProblem(post('new'))) {
+        App::flash($p, 'err');
+    } else {
+        App::$db->prepare('UPDATE users SET pwhash = ? WHERE username = ?')
+            ->execute([password_hash(post('new'), PASSWORD_DEFAULT), $u['username']]);
+        App::audit('password_changed');
+        App::flash('Wachtwoord gewijzigd');
+    }
+    redirect('/account');
+});
+
+// ====================================================================== dashboard
+route('GET', '/', function () {
+    $u = App::require();
+    $certs = App::setting('ica_installed') === '1' ? Certs::all() : [];
+    $valid = array_filter($certs, fn($c) => $c['status'] === 'valid');
+    $expiring = array_filter($valid, fn($c) => $c['not_after'] - time() < 30 * 86400);
+    usort($expiring, fn($a, $b) => $a['not_after'] <=> $b['not_after']);
+    App::view('dashboard', [
+        'stats' => ['valid' => count($valid), 'expiring' => count($expiring),
+            'pending' => count(Requests::list(null, 'pending')),
+            'revoked' => count(array_filter($certs, fn($c) => $c['status'] === 'revoked'))],
+        'expiring' => array_slice($expiring, 0, 10), 'recent' => array_slice($certs, 0, 8),
+        'mine' => Requests::list($u['username'], null, 6), 'crl' => Pki::rootCrlInfo(),
+    ]);
+});
+
+// ====================================================================== instellingen & PKI-beheer
+const SETTING_FIELDS = [
+    'fqdn' => ['FQDN van deze server', 'pki', '/^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/'],
+    'org' => ['Organisatie', 'root', '/^[A-Za-z0-9 .()_-]{1,64}$/'],
+    'country' => ['Landcode', 'root', '/^[A-Z]{2}$/'],
+    'root_cn' => ['Naam root CA', 'root', '/^[A-Za-z0-9 .()_-]{1,64}$/'],
+    'root_days' => ['Geldigheid root (dagen)', 'root', '/^\d{3,5}$/'],
+    'root_key' => ['Sleutel root', 'root', '/^(rsa4096|ec384)$/'],
+    'root_crl_days' => ['Geldigheid root-CRL (dagen)', 'none', '/^\d{1,3}$/'],
+    'name_constraints' => ['Name constraints (optioneel)', 'ica', '/^[A-Za-z0-9.,:;\/_-]*$/'],
+    'ica_cn' => ['Naam intermediate CA', 'ica', '/^[A-Za-z0-9 .()_-]{1,64}$/'],
+    'ica_days' => ['Geldigheid intermediate (dagen)', 'ica', '/^\d{2,5}$/'],
+    'ica_key' => ['Sleutel intermediate', 'ica', '/^(rsa3072|rsa4096|ec256|ec384)$/'],
+    'acme_days' => ['ACME-certificaten (dagen)', 'ica', '/^\d{1,3}$/'],
+    'web_days' => ['Webcertificaten (dagen)', 'ica', '/^\d{1,4}$/'],
+    'client_days' => ['Clientcertificaten (dagen)', 'ica', '/^\d{1,4}$/'],
+    'code_days' => ['Code signing (dagen)', 'ica', '/^\d{1,4}$/'],
+];
+route('GET', '/settings', function () {
+    App::require('admin');
+    App::view('settings', ['fields' => SETTING_FIELDS]);
+});
+route('POST', '/settings', function () {
+    App::checkCsrf();
+    App::require('admin');
+    $s = App::settings();
+    $new = [];
+    $errors = [];
+    foreach (SETTING_FIELDS as $k => [$label, $lock, $re]) {
+        if (!array_key_exists($k, $_POST)) {
+            continue;
+        }
+        $v = post($k);
+        if ($k === 'country') {
+            $v = strtoupper($v);
+        }
+        if ($k === 'fqdn') {
+            $v = strtolower($v);
+        }
+        $locked = ($lock === 'root' && $s['root_installed'] === '1') || ($lock === 'ica' && $s['ica_installed'] === '1')
+            || ($lock === 'pki' && $s['root_installed'] === '1');
+        if ($locked && $v !== $s[$k]) {
+            $errors[] = "$label kan niet meer gewijzigd worden na installatie.";
+            continue;
+        }
+        if (!preg_match($re, $v)) {
+            $errors[] = "Ongeldige waarde voor: $label";
+            continue;
+        }
+        $new[$k] = $v;
+    }
+    if ((int)($new['ica_days'] ?? $s['ica_days']) >= (int)($new['root_days'] ?? $s['root_days'])) {
+        $errors[] = 'De intermediate moet korter geldig zijn dan de root.';
+    }
+    foreach (['acme_days', 'web_days', 'client_days', 'code_days'] as $k) {
+        if ((int)($new[$k] ?? $s[$k]) >= (int)($new['ica_days'] ?? $s['ica_days'])) {
+            $errors[] = 'Certificaten moeten korter geldig zijn dan de intermediate.';
+            break;
+        }
+    }
+    $new['allow_self_approve'] = isset($_POST['allow_self_approve']) ? '1' : '0';
+    if ($errors) {
+        foreach ($errors as $e) {
+            App::flash($e, 'err');
+        }
+    } else {
+        App::saveSettings($new);
+        App::audit('settings_saved', json_encode($new));
+        App::flash('Instellingen opgeslagen');
+    }
+    redirect('/settings');
+});
+route('GET', '/pki', function () {
+    App::require('admin');
+    App::view('pki', ['st' => App::agent()->status(), 'crl' => Pki::rootCrlInfo()]);
+});
+function passphrase(bool $confirm = false): string
+{
+    $p = $_POST['passphrase'] ?? '';
+    if (!is_string($p) || strlen($p) < 12) {
+        throw new HttpError(400, 'De root-passphrase moet minimaal 12 tekens zijn.');
+    }
+    if ($confirm && $p !== ($_POST['passphrase2'] ?? '')) {
+        throw new HttpError(400, 'De passphrases komen niet overeen.');
+    }
+    return $p;
+}
+route('POST', '/pki/root/install', function () {
+    App::checkCsrf();
+    App::require('admin');
+    if (App::setting('root_installed') === '1') {
+        throw new HttpError(409, 'Root is al geïnstalleerd.');
+    }
+    if (!isset($_POST['confirm_settings'])) {
+        throw new HttpError(400, 'Bevestig dat de instellingen kloppen.');
+    }
+    Pki::installRoot(passphrase(true));
+    App::flash('Root CA aangemaakt en weer uitgezet. Bewaar de passphrase veilig: zonder passphrase is de root onbruikbaar.');
+    redirect('/pki');
+});
+route('POST', '/pki/root/crl', function () {
+    App::checkCsrf();
+    App::require('admin');
+    Pki::renewRootCrl(passphrase());
+    App::flash('Root-CRL vernieuwd.');
+    redirect('/pki');
+});
+route('POST', '/pki/ca/install', function () {
+    App::checkCsrf();
+    App::require('admin');
+    $pass = passphrase();
+    @set_time_limit(600);
+    $steps = [];
+    try {
+        Pki::installIntermediate($pass, function (string $s) use (&$steps) {
+            $steps[] = $s;
+        });
+        App::flash('Intermediate CA geïnstalleerd en ACME is actief. Het portal gebruikt nu een eigen certificaat.');
+    } catch (\Throwable $e) {
+        App::flash('Installatie mislukt bij stap "' . end($steps) . '": ' . $e->getMessage(), 'err');
+    }
+    redirect('/pki');
+});
+route('POST', '/pki/control/(root|ca)/(start|stop|restart)', function (string $svc, string $action) {
+    App::checkCsrf();
+    App::require('admin');
+    App::agent()->call("control/$svc/$action", []);
+    App::audit("control_$svc", $action);
+    App::flash(($svc === 'root' ? 'Root CA' : 'Intermediate CA') . ": $action uitgevoerd");
+    redirect('/pki');
+});
+route('POST', '/pki/portal-cert', function () {
+    App::checkCsrf();
+    App::require('admin');
+    Pki::issuePortalCert();
+    App::flash('Nieuw portal-certificaat uitgegeven.');
+    redirect('/pki');
+});
+route('GET', '/pki/logs/(rzpki-[a-z]+)', function (string $name) {
+    App::require('admin');
+    $l = App::agent()->call("logs/$name?lines=300");
+    App::view('logs', ['name' => $name, 'logs' => $l['logs'] ?? '']);
+});
+
+// ====================================================================== certificaten
+route('GET', '/certs', function () {
+    App::require();
+    $status = $_GET['status'] ?? 'valid';
+    $q = strtolower(trim((string)($_GET['q'] ?? '')));
+    $certs = array_filter(Certs::all(), fn($c) => ($status === '' || $c['status'] === $status)
+        && ($q === '' || str_contains(strtolower($c['cn'] . ' ' . $c['san'] . ' ' . $c['serial_hex']), $q)));
+    App::view('certs', ['certs' => $certs, 'status' => $status, 'q' => $q]);
+});
+route('GET', '/certs/([0-9a-f]+)', function (string $hex) {
+    App::require();
+    $c = Certs::find($hex) ?? throw new HttpError(404, 'Certificaat niet gevonden');
+    $st = App::$db->prepare('SELECT id, requester FROM requests WHERE serial_hex = ?');
+    $st->execute([$c['serial_hex']]);
+    App::view('cert', ['c' => $c, 'info' => Crypto::certInfo($c['pem']), 'req' => $st->fetch() ?: null]);
+});
+route('GET', '/certs/([0-9a-f]+)/(pem|der|fullchain)', function (string $hex, string $fmt) {
+    App::require();
+    $c = Certs::find($hex) ?? throw new HttpError(404, 'Certificaat niet gevonden');
+    $name = preg_replace('/[^A-Za-z0-9._-]/', '_', $c['cn']);
+    match ($fmt) {
+        'der' => App::download(Crypto::pemToDer($c['pem']), "$name.cer", 'application/pkix-cert'),
+        'fullchain' => App::download($c['pem'] . Pki::publicFile('intermediate.crt.pem'), "$name-fullchain.pem", 'application/x-pem-file'),
+        default => App::download($c['pem'], "$name.pem", 'application/x-pem-file'),
+    };
+});
+const REVOKE_REASONS = [0 => 'Niet gespecificeerd', 1 => 'Sleutel gecompromitteerd', 3 => 'Eigenaar gewijzigd',
+    4 => 'Vervangen', 5 => 'Niet meer in gebruik'];
+route('POST', '/certs/([0-9a-f]+)/revoke', function (string $hex) {
+    App::checkCsrf();
+    App::require('approver');
+    $c = Certs::find($hex) ?? throw new HttpError(404, 'Certificaat niet gevonden');
+    $code = (int)post('reason', '0');
+    if (!isset(REVOKE_REASONS[$code])) {
+        throw new HttpError(400, 'Ongeldige reden');
+    }
+    App::stepCa()->revoke($c['serial_dec'], $code, REVOKE_REASONS[$code]);
+    @unlink(App::$data . '/cache/ica.crl');
+    App::audit('cert_revoked', "{$c['cn']} {$c['serial_hex']} " . REVOKE_REASONS[$code]);
+    App::flash("Certificaat {$c['cn']} ingetrokken.");
+    redirect("/certs/$hex");
+});
+
+// ====================================================================== aanvragen
+route('GET', '/request', function () {
+    App::require();
+    App::view('request', ['kind' => $_GET['kind'] ?? 'web']);
+});
+route('POST', '/request', function () {
+    App::checkCsrf();
+    $u = App::require();
+    $kind = post('kind');
+    $keyFile = null;
+    if (post('mode') === 'csr') {
+        $csr = post('csr');
+        if (!empty($_FILES['csr_file']['tmp_name']) && is_uploaded_file($_FILES['csr_file']['tmp_name'])) {
+            $csr = (string)file_get_contents($_FILES['csr_file']['tmp_name']);
+        }
+    } else {
+        $cn = post('cn');
+        if ($cn === '' || mb_strlen($cn) > 64) {
+            throw new HttpError(400, 'Common Name is verplicht (max 64 tekens).');
+        }
+        $sans = Crypto::parseSans(post('sans'));
+        if ($kind !== 'code' && !$sans['dns'] && !$sans['ip'] && !$sans['email']) {
+            try {
+                $sans = Crypto::parseSans($cn); // CN als SAN gebruiken als het een geldige naam/IP is
+            } catch (HttpError) {
+                if ($kind === 'web') {
+                    throw new HttpError(400, 'Geef minimaal één DNS-naam of IP op als SAN.');
+                }
+            }
+        }
+        if ($kind === 'code') {
+            $sans = ['dns' => [], 'ip' => [], 'email' => array_slice($sans['email'], 0, 1)];
+        }
+        $key = Crypto::genKey(post('key_type', 'rsa3072'));
+        $csr = Crypto::buildCsr($key, $cn, App::setting('org'), $sans);
+        openssl_pkey_export($key, $keyPem);
+        $keyFile = bin2hex(random_bytes(12)) . '.key';
+        file_put_contents(App::$data . "/keys/$keyFile", $keyPem);
+        chmod(App::$data . "/keys/$keyFile", 0600);
+    }
+    $id = Requests::create($kind, $csr, $keyFile, $u['username'], 'portal', post('note'));
+    App::flash("Aanvraag #$id ingediend. Een goedkeurder moet hem nog goedkeuren.");
+    redirect("/requests/$id");
+});
+route('GET', '/requests', function () {
+    $u = App::require();
+    $all = !empty($_GET['all']) && App::can('approver');
+    App::view('requests', ['items' => Requests::list($all ? null : $u['username']), 'all' => $all]);
+});
+function ownRequest(int $id, bool $ownerOnly = false): array
+{
+    $u = App::require();
+    $r = Requests::get($id);
+    if (!$r || ($r['requester'] !== $u['username'] && !App::can('approver'))) {
+        throw new HttpError(404, 'Aanvraag niet gevonden');
+    }
+    if ($ownerOnly && $r['requester'] !== $u['username'] && $u['role'] !== 'admin') {
+        throw new HttpError(403, 'Alleen de aanvrager kan de privésleutel downloaden.');
+    }
+    return $r;
+}
+route('GET', '/requests/(\d+)', function (string $id) {
+    $r = ownRequest((int)$id);
+    $hasKey = $r['key_file'] && is_file(App::$data . '/keys/' . $r['key_file']);
+    App::view('request_detail', ['r' => $r, 'hasKey' => $hasKey,
+        'info' => $r['cert_pem'] ? Crypto::certInfo($r['cert_pem']) : null]);
+});
+route('GET', '/requests/(\d+)/(cert|fullchain|key)', function (string $id, string $what) {
+    $r = ownRequest((int)$id, $what === 'key');
+    $name = preg_replace('/[^A-Za-z0-9._-]/', '_', $r['cn']);
+    if ($what === 'key') {
+        $f = App::$data . '/keys/' . $r['key_file'];
+        if (!$r['key_file'] || !is_file($f)) {
+            throw new HttpError(404, 'Sleutel niet (meer) beschikbaar');
+        }
+        App::audit('key_downloaded', "#$id");
+        App::download((string)file_get_contents($f), "$name.key", 'application/x-pem-file');
+    }
+    if ($r['status'] !== 'issued') {
+        throw new HttpError(409, 'Nog niet uitgegeven');
+    }
+    App::download($what === 'cert' ? $r['cert_pem'] : Requests::fullchain($r),
+        $name . ($what === 'cert' ? '.pem' : '-fullchain.pem'), 'application/x-pem-file');
+});
+route('POST', '/requests/(\d+)/pfx', function (string $id) {
+    App::checkCsrf();
+    $r = ownRequest((int)$id, true);
+    if ($r['status'] !== 'issued' || !$r['key_file']) {
+        throw new HttpError(409, 'Geen certificaat of sleutel beschikbaar');
+    }
+    $pw = $_POST['password'] ?? '';
+    if (!is_string($pw) || strlen($pw) < 8) {
+        App::flash('PFX-wachtwoord minimaal 8 tekens', 'err');
+        redirect("/requests/$id");
+    }
+    $key = (string)file_get_contents(App::$data . '/keys/' . $r['key_file']);
+    $pfx = Crypto::pfx($r['cert_pem'], $key, Crypto::splitPems($r['chain_pem'] . Pki::publicFile('root.crt.pem')), $pw, $r['cn']);
+    App::audit('pfx_downloaded', "#$id");
+    App::download($pfx, preg_replace('/[^A-Za-z0-9._-]/', '_', $r['cn']) . '.pfx', 'application/x-pkcs12');
+});
+route('POST', '/requests/(\d+)/delete-key', function (string $id) {
+    App::checkCsrf();
+    $r = ownRequest((int)$id, true);
+    if ($r['key_file']) {
+        @unlink(App::$data . '/keys/' . $r['key_file']);
+        App::$db->prepare('UPDATE requests SET key_file = NULL WHERE id = ?')->execute([(int)$id]);
+        App::audit('key_deleted', "#$id");
+        App::flash('Privésleutel van de server verwijderd.');
+    }
+    redirect("/requests/$id");
+});
+route('POST', '/requests/(\d+)/cancel', function (string $id) {
+    App::checkCsrf();
+    $r = ownRequest((int)$id);
+    if ($r['status'] === 'pending') {
+        App::$db->prepare("UPDATE requests SET status = 'canceled' WHERE id = ?")->execute([(int)$id]);
+        App::audit('request_canceled', "#$id");
+    }
+    redirect("/requests/$id");
+});
+
+// ====================================================================== pending
+route('GET', '/pending', function () {
+    App::require('approver');
+    App::view('pending', ['items' => Requests::list(null, 'pending')]);
+});
+route('POST', '/pending/(\d+)/(approve|reject)', function (string $id, string $action) {
+    App::checkCsrf();
+    $u = App::require('approver');
+    if ($action === 'approve') {
+        $r = Requests::approve((int)$id, $u['username']);
+        App::flash("Aanvraag #$id goedgekeurd — certificaat {$r['serial_hex']} uitgegeven.");
+    } else {
+        Requests::reject((int)$id, $u['username'], post('reason'));
+        App::flash("Aanvraag #$id afgewezen.", 'warn');
+    }
+    redirect(post('back', '/pending') === "/requests/$id" ? "/requests/$id" : '/pending');
+});
+
+// ====================================================================== ACME, downloads
+route('GET', '/acme', function () {
+    App::require();
+    App::view('acme');
+});
+route('GET', '/downloads', function () {
+    App::require();
+    $files = [];
+    foreach (glob('/var/www/downloads/*') ?: [] as $f) {
+        $files[] = ['name' => basename($f), 'size' => filesize($f), 'sha256' => hash_file('sha256', $f)];
+    }
+    App::view('downloads', ['files' => $files]);
+});
+route('GET', '/downloads/([A-Za-z0-9._-]+)', function (string $f) {
+    $path = "/var/www/downloads/$f";
+    if (!is_file($path)) {
+        throw new HttpError(404, 'Niet gevonden');
+    }
+    App::download((string)file_get_contents($path), $f, 'application/octet-stream');
+});
+
+// ====================================================================== GPG / RPM
+route('GET', '/gpg', function () {
+    App::require('approver');
+    App::view('gpg', ['keys' => Gpg::keys()]);
+});
+route('POST', '/gpg/generate', function () {
+    App::checkCsrf();
+    App::require('admin');
+    Gpg::generate(post('name'), post('email'), (int)post('years', '3'));
+    App::audit('gpg_key_generated', post('name') . ' <' . post('email') . '>');
+    App::flash('GPG-sleutel aangemaakt');
+    redirect('/gpg');
+});
+route('GET', '/gpg/([A-F0-9]{40})/public', function (string $fpr) {
+    App::require();
+    App::download(Gpg::publicKey($fpr), 'RPM-GPG-KEY-rzpki-' . substr($fpr, -8), 'application/pgp-keys');
+});
+route('POST', '/gpg/sign', function () {
+    App::checkCsrf();
+    App::require('approver');
+    $f = $_FILES['rpm'] ?? null;
+    if (!$f || !is_uploaded_file($f['tmp_name']) || !str_ends_with(strtolower($f['name']), '.rpm')) {
+        throw new HttpError(400, 'Upload een .rpm-bestand');
+    }
+    $tmp = tempnam(sys_get_temp_dir(), 'rpm') . '.rpm';
+    move_uploaded_file($f['tmp_name'], $tmp);
+    try {
+        Gpg::signRpm($tmp, post('fpr'));
+        App::audit('rpm_signed', $f['name'] . ' ' . substr(post('fpr'), -16));
+        App::download((string)file_get_contents($tmp), $f['name'], 'application/x-rpm');
+    } finally {
+        @unlink($tmp);
+    }
+});
+
+// ====================================================================== gebruikers & tokens
+route('GET', '/users', function () {
+    App::require('admin');
+    App::view('users', ['users' => App::$db->query('SELECT * FROM users ORDER BY username')->fetchAll()]);
+});
+route('POST', '/users', function () {
+    App::checkCsrf();
+    App::require('admin');
+    $u = strtolower(post('username'));
+    if (!preg_match('/^[a-z0-9._-]{3,32}$/', $u) || App::getUser($u)) {
+        App::flash('Ongeldige of bestaande gebruikersnaam', 'err');
+    } elseif ($p = App::pwProblem(post('password'))) {
+        App::flash($p, 'err');
+    } else {
+        App::createUser($u, post('fullname'), post('email'), post('role'), post('password'));
+        App::audit('user_created', "$u (" . post('role') . ')');
+        App::flash("Gebruiker $u aangemaakt");
+    }
+    redirect('/users');
+});
+route('POST', '/users/([a-z0-9._-]+)', function (string $name) {
+    App::checkCsrf();
+    $me = App::require('admin');
+    $t = App::getUser($name) ?? throw new HttpError(404, 'Onbekende gebruiker');
+    $role = isset(App::ROLES[post('role')]) ? post('role') : $t['role'];
+    $active = isset($_POST['active']) ? 1 : 0;
+    if ($name === $me['username'] && ($role !== 'admin' || !$active)) {
+        App::flash('Je kunt jezelf niet degraderen of uitschakelen', 'err');
+        redirect('/users');
+    }
+    App::$db->prepare('UPDATE users SET role = ?, active = ? WHERE username = ?')->execute([$role, $active, $name]);
+    if (post('password') !== '') {
+        if ($p = App::pwProblem(post('password'))) {
+            App::flash($p, 'err');
+            redirect('/users');
+        }
+        App::$db->prepare('UPDATE users SET pwhash = ? WHERE username = ?')->execute([password_hash(post('password'), PASSWORD_DEFAULT), $name]);
+    }
+    App::audit('user_updated', "$name role=$role active=$active");
+    App::flash("Gebruiker $name bijgewerkt");
+    redirect('/users');
+});
+route('GET', '/tokens', function () {
+    $u = App::require();
+    $st = App::$db->prepare('SELECT * FROM tokens WHERE username = ? ORDER BY id DESC');
+    $st->execute([$u['username']]);
+    $new = $_SESSION['new_token'] ?? null;
+    unset($_SESSION['new_token']);
+    App::view('tokens', ['tokens' => $st->fetchAll(), 'new' => $new]);
+});
+route('POST', '/tokens', function () {
+    App::checkCsrf();
+    $u = App::require();
+    $name = post('name');
+    if (!preg_match('/^[A-Za-z0-9 ._-]{2,64}$/', $name)) {
+        throw new HttpError(400, 'Ongeldige naam');
+    }
+    $auto = isset($_POST['auto_approve']) && $u['role'] === 'admin' ? 1 : 0;
+    $token = 'rzp_' . StepCa::b64u(random_bytes(30));
+    App::$db->prepare('INSERT INTO tokens(username, name, token_hash, auto_approve, created_at) VALUES(?,?,?,?,?)')
+        ->execute([$u['username'], $name, hash('sha256', $token), $auto, time()]);
+    App::audit('token_created', $name . ($auto ? ' (auto-approve)' : ''));
+    $_SESSION['new_token'] = $token;
+    redirect('/tokens');
+});
+route('POST', '/tokens/(\d+)/delete', function (string $id) {
+    App::checkCsrf();
+    $u = App::require();
+    App::$db->prepare('DELETE FROM tokens WHERE id = ? AND username = ?')->execute([(int)$id, $u['username']]);
+    App::audit('token_deleted', "#$id");
+    redirect('/tokens');
+});
+route('GET', '/audit', function () {
+    App::require('admin');
+    App::view('audit', ['rows' => App::$db->query('SELECT * FROM audit ORDER BY id DESC LIMIT 300')->fetchAll()]);
+});
+
+// ====================================================================== API (CLI)
+function apiUser(): array
+{
+    $h = $_SERVER['HTTP_AUTHORIZATION'] ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ?? '';
+    if (!preg_match('/^Bearer\s+(rzp_[A-Za-z0-9_-]{20,})$/', $h, $m)) {
+        throw new HttpError(401, 'API-token ontbreekt (Authorization: Bearer rzp_...)');
+    }
+    $st = App::$db->prepare('SELECT * FROM tokens WHERE token_hash = ?');
+    $st->execute([hash('sha256', $m[1])]);
+    $t = $st->fetch() ?: throw new HttpError(401, 'Ongeldig token');
+    $u = App::getUser($t['username']);
+    if (!$u || !$u['active']) {
+        throw new HttpError(401, 'Gebruiker uitgeschakeld');
+    }
+    App::$db->prepare('UPDATE tokens SET last_used = ? WHERE id = ?')->execute([time(), $t['id']]);
+    App::setApiUser($u);
+    return [$u, $t];
+}
+function apiRequest(array $r): array
+{
+    return ['id' => (int)$r['id'], 'kind' => $r['kind'], 'cn' => $r['cn'], 'sans' => $r['sans'], 'status' => $r['status'],
+        'serial' => $r['serial_hex'], 'created_at' => (int)$r['created_at'], 'error' => $r['error'],
+        'certificate' => $r['status'] === 'issued' ? $r['cert_pem'] : null,
+        'chain' => $r['status'] === 'issued' ? $r['chain_pem'] : null];
+}
+route('GET', '/api/v1/ca', fn() => App::json(['root' => Pki::publicFile('root.crt.pem'),
+    'intermediate' => Pki::publicFile('intermediate.crt.pem'), 'fqdn' => App::setting('fqdn'),
+    'acme_directory' => 'https://' . App::setting('fqdn') . ':' . (getenv('CA_PUBLIC_PORT') ?: '9000') . '/acme/acme/directory']));
+route('GET', '/api/v1/me', function () {
+    [$u, $t] = apiUser();
+    App::json(['username' => $u['username'], 'role' => $u['role'], 'token' => $t['name'], 'auto_approve' => (bool)$t['auto_approve']]);
+});
+route('POST', '/api/v1/requests', function () {
+    [$u, $t] = apiUser();
+    $b = json_decode((string)file_get_contents('php://input'), true) ?: [];
+    $id = Requests::create((string)($b['kind'] ?? 'web'), (string)($b['csr'] ?? ''), null, $u['username'], 'api',
+        (string)($b['note'] ?? 'via CLI'), (bool)$t['auto_approve']);
+    App::json(apiRequest(Requests::get($id)), 201);
+});
+route('GET', '/api/v1/requests', function () {
+    [$u] = apiUser();
+    App::json(array_map('RzPKI\apiRequest', Requests::list($u['username'], null, 100)));
+});
+route('GET', '/api/v1/requests/(\d+)', function (string $id) {
+    [$u] = apiUser();
+    $r = Requests::get((int)$id);
+    if (!$r || ($r['requester'] !== $u['username'] && !App::can('approver'))) {
+        throw new HttpError(404, 'Niet gevonden');
+    }
+    App::json(apiRequest($r));
+});
+
+// ====================================================================== dispatch
+try {
+    App::boot();
+    if (!$isApi) {
+        App::startSession();
+    }
+    header('X-Frame-Options: DENY');
+    header('X-Content-Type-Options: nosniff');
+    header('Referrer-Policy: same-origin');
+    header("Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:");
+    // Poort 80: alleen publieke CA-bestanden
+    if (empty($_SERVER['HTTPS']) && !preg_match('#^/(ca|crl)/|^/healthz$#', $path) && getenv('RZPKI_FORCE_HTTPS') !== '0') {
+        redirect('https://' . preg_replace('/:\d+$/', '', $_SERVER['HTTP_HOST'] ?? App::setting('fqdn')) . ($_SERVER['REQUEST_URI'] ?? '/'));
+    }
+    if (!$isApi && App::userCount() === 0 && $path !== '/setup' && !preg_match('#^/(ca|crl)/#', $path)) {
+        redirect('/setup');
+    }
+    foreach ($routes as [$m, $re, $h]) {
+        if ($m === $method && preg_match($re, $path, $mm)) {
+            $h(...array_slice($mm, 1));
+            exit;
+        }
+    }
+    throw new HttpError(404, 'Pagina niet gevonden');
+} catch (Redirect $r) {
+    redirect($r->to);
+} catch (HttpError $e) {
+    if ($isApi) {
+        App::json(['error' => $e->getMessage()], $e->status);
+    }
+    App::view('error', ['error' => $e->getMessage()], $e->status);
+} catch (\Throwable $e) {
+    error_log((string)$e);
+    if ($isApi) {
+        App::json(['error' => $e->getMessage()], 500);
+    }
+    if (isset(App::$db)) {
+        App::view('error', ['error' => $e->getMessage()], 500);
+    }
+    http_response_code(500);
+    echo 'Interne fout: ' . htmlspecialchars($e->getMessage());
+}

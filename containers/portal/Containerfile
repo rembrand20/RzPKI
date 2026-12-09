@@ -1,0 +1,16 @@
+FROM docker.io/library/php:8.3-apache
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends gnupg rpm openssl ca-certificates \
+ && docker-php-ext-install pdo_mysql \
+ && a2enmod ssl headers rewrite \
+ && rm -rf /var/lib/apt/lists/* /etc/apache2/sites-enabled/* \
+ && sed -i 's/^Listen 80$//; s/^\s*Listen 443$//' /etc/apache2/ports.conf
+COPY php.ini /usr/local/etc/php/conf.d/rzpki.ini
+COPY apache/rzpki.conf /etc/apache2/sites-enabled/rzpki.conf
+COPY app /var/www/rzpki
+COPY entrypoint.sh /usr/local/bin/rzpki-entrypoint
+RUN chmod 755 /usr/local/bin/rzpki-entrypoint && chown -R root:root /var/www/rzpki
+ENV RZPKI_DATA=/var/lib/rzpki
+VOLUME /var/lib/rzpki
+EXPOSE 8080 8443
+ENTRYPOINT ["/usr/local/bin/rzpki-entrypoint"]

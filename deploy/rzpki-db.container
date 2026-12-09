@@ -1,0 +1,19 @@
+# RzPKI - MariaDB (portal-database + step-ca database)
+[Unit]
+Description=RzPKI MariaDB
+
+[Container]
+Image=docker.io/library/mariadb:11.4
+ContainerName=rzpki-db
+Network=rzpki.network
+Volume=rzpki-db:/var/lib/mysql:Z
+Volume=%h/.config/rzpki/db-init:/docker-entrypoint-initdb.d:Z,ro
+EnvironmentFile=%h/.config/rzpki/db.env
+HealthCmd=healthcheck.sh --connect --innodb_initialized
+HealthInterval=30s
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target

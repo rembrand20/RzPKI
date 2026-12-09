@@ -1,0 +1,27 @@
+<?php namespace RzPKI; $title = $c['cn']; ?>
+<h1><?= e($c['cn']) ?> <?= status_pill($c['status']) ?></h1>
+<div class="card"><dl>
+  <dt>Subject</dt><dd><?= e($info['subject']) ?></dd>
+  <dt>Uitgever</dt><dd><?= e($info['issuer']) ?></dd>
+  <dt>Serial</dt><dd class="mono"><?= e($c['serial_hex']) ?></dd>
+  <dt>Geldig</dt><dd><?= fmt_ts($info['not_before']) ?> → <?= fmt_ts($info['not_after']) ?></dd>
+  <?php if ($info['san']): ?><dt>SAN</dt><dd><?= e($info['san']) ?></dd><?php endif; ?>
+  <?php if ($info['eku']): ?><dt>Gebruik</dt><dd><?= e($info['eku']) ?></dd><?php endif; ?>
+  <dt>Uitgegeven via</dt><dd><?= e($c['provisioner']) ?><?php if ($req): ?> · <a href="/requests/<?= (int)$req['id'] ?>">aanvraag #<?= (int)$req['id'] ?></a> door <?= e($req['requester']) ?><?php endif; ?></dd>
+  <?php if ($c['status'] === 'revoked'): ?><dt>Ingetrokken</dt><dd><?= fmt_ts($c['revoked_at']) ?> · <?= e($c['revoke_reason']) ?></dd><?php endif; ?>
+  <dt>SHA-256</dt><dd class="mono small"><?= e($info['sha256']) ?></dd>
+</dl>
+<div class="actions">
+  <a class="btn" href="/certs/<?= e($c['serial_hex']) ?>/pem">PEM</a>
+  <a class="btn" href="/certs/<?= e($c['serial_hex']) ?>/fullchain">Fullchain</a>
+  <a class="btn" href="/certs/<?= e($c['serial_hex']) ?>/der">DER (.cer)</a>
+  <?php if ($req): ?><a class="btn primary" href="/requests/<?= (int)$req['id'] ?>">Aanvraag / PFX →</a><?php endif; ?>
+</div></div>
+<?php if ($c['status'] === 'valid' && App::can('approver')): ?>
+<div class="card"><h2>Intrekken</h2>
+<form method="post" action="/certs/<?= e($c['serial_hex']) ?>/revoke" class="row end"><?= csrf_field() ?>
+  <div><label>Reden</label><select name="reason"><?php foreach (REVOKE_REASONS as $k => $v): ?><option value="<?= $k ?>"><?= e($v) ?></option><?php endforeach; ?></select></div>
+  <div><label class="check"><input type="checkbox" required> Ik weet het zeker</label></div>
+  <div><button class="danger">Intrekken</button></div>
+</form></div><?php endif; ?>
+<details class="card"><summary>PEM</summary><pre><?= e($c['pem']) ?></pre></details>

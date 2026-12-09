@@ -1,0 +1,235 @@
+<?php
+declare(strict_types=1);
+
+namespace RzPKI;
+
+/**
+ * Communicatie met step-ca:
+ *  - JWK-provisioner sleutels (EC P-256) beheren
+ *  - one-time tokens (JWT ES256) maken
+ *  - CSR's laten tekenen (/1.0/sign) en certs intrekken (/1.0/revoke)
+ *  - ca.json + templates genereren voor de installatie
+ */
+final class StepCa
+{
+    public const PROVISIONERS = [
+        'web'    => ['name' => 'portal-web',    'label' => 'Webserver (TLS, SAN)', 'tpl' => 'web.tpl'],
+        'client' => ['name' => 'portal-client', 'label' => 'Client (mTLS/VPN)',     'tpl' => 'client.tpl'],
+        'code'   => ['name' => 'portal-code',   'label' => 'Code signing',          'tpl' => 'code.tpl'],
+    ];
+
+    public function __construct(
+        private string $url,          // https://rzpki-ca:9000
+        private string $rootPemFile,  // voor TLS-verificatie
+        private string $keyDir,       // map met provisioner-sleutels (portal-only)
+    ) {}
+
+    // ------------------------------------------------------------ helpers
+    public static function b64u(string $bin): string
+    {
+        return rtrim(strtr(base64_encode($bin), '+/', '-_'), '=');
+    }
+
+    /** Maak een nieuw provisioner-sleutelpaar; geeft publieke JWK terug. */
+    public function createProvisionerKey(string $kind): array
+    {
+        $key = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'prime256v1']);
+        if (!$key) {
+            throw new \RuntimeException('Kon EC-sleutel niet genereren');
+        }
+        openssl_pkey_export($key, $pem);
+        if (!is_dir($this->keyDir)) {
+            mkdir($this->keyDir, 0700, true);
+        }
+        $file = $this->keyDir . "/$kind.key";
+        file_put_contents($file, $pem);
+        chmod($file, 0600);
+        return self::publicJwk($key);
+    }
+
+    public static function publicJwk($key): array
+    {
+        $d = openssl_pkey_get_details($key)['ec'];
+        $x = self::b64u(str_pad($d['x'], 32, "\0", STR_PAD_LEFT));
+        $y = self::b64u(str_pad($d['y'], 32, "\0", STR_PAD_LEFT));
+        // RFC 7638 thumbprint: leden in lexicografische volgorde, geen spaties
+        $kid = self::b64u(hash('sha256', '{"crv":"P-256","kty":"EC","x":"' . $x . '","y":"' . $y . '"}', true));
+        return ['use' => 'sig', 'kty' => 'EC', 'kid' => $kid, 'crv' => 'P-256', 'alg' => 'ES256', 'x' => $x, 'y' => $y];
+    }
+
+    private function loadKey(string $kind)
+    {
+        $pem = @file_get_contents($this->keyDir . "/$kind.key");
+        if ($pem === false) {
+            throw new \RuntimeException("Provisioner-sleutel '$kind' ontbreekt; is de intermediate geïnstalleerd?");
+        }
+        return openssl_pkey_get_private($pem);
+    }
+
+    /** DER ECDSA-handtekening -> JOSE r||s (64 bytes) */
+    private static function derToJose(string $der): string
+    {
+        $pos = 2;
+        if (ord($der[1]) & 0x80) {
+            $pos += ord($der[1]) & 0x7f;
+        }
+        $out = '';
+        for ($i = 0; $i < 2; $i++) {
+            $pos++; // 0x02
+            $len = ord($der[$pos++]);
+            $int = substr($der, $pos, $len);
+            $pos += $len;
+            $out .= str_pad(ltrim($int, "\0"), 32, "\0", STR_PAD_LEFT);
+        }
+        return $out;
+    }
+
+    public function token(string $kind, string $subject, array $sans, string $path): string
+    {
+        $key = $this->loadKey($kind);
+        $jwk = self::publicJwk($key);
+        $now = time();
+        $hdr = ['alg' => 'ES256', 'kid' => $jwk['kid'], 'typ' => 'JWT'];
+        $claims = [
+            'iss' => self::PROVISIONERS[$kind]['name'],
+            'sub' => $subject,
+            'aud' => rtrim($this->url, '/') . $path,
+            'iat' => $now, 'nbf' => $now - 30, 'exp' => $now + 300,
+            'jti' => bin2hex(random_bytes(16)),
+        ];
+        if ($sans !== []) {
+            $claims['sans'] = array_values($sans);
+        }
+        $input = self::b64u(json_encode($hdr)) . '.' . self::b64u(json_encode($claims, JSON_UNESCAPED_SLASHES));
+        if (!openssl_sign($input, $sig, $key, OPENSSL_ALGO_SHA256)) {
+            throw new \RuntimeException('JWT ondertekenen mislukt');
+        }
+        return $input . '.' . self::b64u(self::derToJose($sig));
+    }
+
+    private function call(string $path, array $body): array
+    {
+        $ch = curl_init(rtrim($this->url, '/') . $path);
+        curl_setopt_array($ch, [
+            CURLOPT_POST => true,
+            CURLOPT_POSTFIELDS => json_encode($body, JSON_UNESCAPED_SLASHES),
+            CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_CAINFO => $this->rootPemFile,
+            CURLOPT_TIMEOUT => 30,
+        ]);
+        $res = curl_exec($ch);
+        $code = curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+        $err = curl_error($ch);
+        curl_close($ch);
+        if ($res === false) {
+            throw new \RuntimeException("CA niet bereikbaar: $err");
+        }
+        $j = json_decode((string)$res, true) ?? [];
+        if ($code >= 400) {
+            throw new \RuntimeException('CA weigerde: ' . ($j['message'] ?? $j['detail'] ?? substr((string)$res, 0, 300)));
+        }
+        return $j;
+    }
+
+    /**
+     * Teken een CSR. $sans moet exact overeenkomen met de SAN's in de CSR
+     * (DNS, IP, e-mail). Geeft ['crt' => PEM, 'chain' => [PEM...]].
+     */
+    public function sign(string $kind, string $csrPem, string $subject, array $sans, ?int $days = null): array
+    {
+        $token = $this->token($kind, $subject, $sans, '/1.0/sign');
+        $body = ['csr' => $csrPem, 'ott' => $token];
+        if ($days) {
+            $body['notAfter'] = ($days * 24) . 'h';
+        }
+        $j = $this->call('/1.0/sign', $body);
+        return ['crt' => $j['crt'] ?? '', 'chain' => $j['certChain'] ?? [$j['crt'] ?? '', $j['ca'] ?? '']];
+    }
+
+    /** Passieve intrekking. $serialDec = decimaal serienummer (zoals step-ca het opslaat). */
+    public function revoke(string $serialDec, int $reasonCode, string $reason): void
+    {
+        $token = $this->token('web', $serialDec, [], '/1.0/revoke');
+        $this->call('/1.0/revoke', ['serial' => $serialDec, 'ott' => $token, 'reasonCode' => $reasonCode,
+            'reason' => $reason, 'passive' => true]);
+    }
+
+    // ------------------------------------------------------------ configuratie
+    /** Templates voor de provisioners. */
+    public static function templates(string $org, string $crlUrl): array
+    {
+        $ku = '{{- if typeIs "*rsa.PublicKey" .Insecure.CR.PublicKey }}["keyEncipherment", "digitalSignature"]{{- else }}["digitalSignature"]{{- end }}';
+        $orgJ = json_encode($org);
+        $crl = json_encode([$crlUrl]);
+        $tls = fn(string $eku) => <<<TPL
+{
+  "subject": {"commonName": {{ toJson .Subject.CommonName }}, "organization": $orgJ},
+  "sans": {{ toJson .SANs }},
+  "keyUsage": $ku,
+  "extKeyUsage": $eku,
+  "basicConstraints": {"isCA": false},
+  "crlDistributionPoints": $crl
+}
+TPL;
+        return [
+            'web.tpl'    => $tls('["serverAuth", "clientAuth"]'),
+            'acme.tpl'   => $tls('["serverAuth", "clientAuth"]'),
+            'client.tpl' => $tls('["clientAuth"]'),
+            'code.tpl'   => <<<TPL
+{
+  "subject": {"commonName": {{ toJson .Insecure.CR.Subject.CommonName }}, "organization": $orgJ},
+  "sans": {{ toJson .SANs }},
+  "keyUsage": ["digitalSignature"],
+  "extKeyUsage": ["codeSigning"],
+  "basicConstraints": {"isCA": false},
+  "crlDistributionPoints": $crl
+}
+TPL,
+        ];
+    }
+
+    /**
+     * Volledige ca.json. Het DB-wachtwoord vult de agent in (placeholder).
+     * $jwks = ['web' => jwk, 'client' => jwk, 'code' => jwk]
+     */
+    public static function caJson(array $s, array $jwks): array
+    {
+        $dur = fn(int $days) => ($days * 24) . 'h';
+        $claims = fn(int $days) => [
+            'minTLSCertDuration' => '5m', 'maxTLSCertDuration' => $dur($days), 'defaultTLSCertDuration' => $dur($days),
+        ];
+        $prov = [[
+            'type' => 'ACME', 'name' => 'acme',
+            'challenges' => ['http-01', 'dns-01', 'tls-alpn-01'],
+            'claims' => $claims((int)$s['acme_days']),
+            'options' => ['x509' => ['templateFile' => '/home/step/templates/acme.tpl']],
+        ]];
+        $days = ['web' => (int)$s['web_days'], 'client' => (int)$s['client_days'], 'code' => (int)$s['code_days']];
+        foreach (self::PROVISIONERS as $kind => $p) {
+            $prov[] = [
+                'type' => 'JWK', 'name' => $p['name'], 'key' => $jwks[$kind],
+                'claims' => $claims($days[$kind]) + ['disableRenewal' => false],
+                'options' => ['x509' => ['templateFile' => '/home/step/templates/' . $p['tpl']]],
+            ];
+        }
+        return [
+            'root' => '/home/step/certs/root_ca.crt',
+            'crt' => '/home/step/certs/intermediate_ca.crt',
+            'key' => '/home/step/secrets/intermediate_ca_key',
+            'address' => ':9000',
+            'insecureAddress' => '',
+            'dnsNames' => array_values(array_unique([$s['fqdn'], 'rzpki-ca', 'localhost'])),
+            'logger' => ['format' => 'text'],
+            'db' => ['type' => 'mysql', 'dataSource' => 'stepca:${STEPCA_DB_PASSWORD}@tcp(rzpki-db:3306)/',
+                     'database' => 'stepca'],
+            'crl' => ['enabled' => true, 'generateOnRevoke' => true, 'cacheDuration' => '24h0m0s',
+                      'renewPeriod' => '16h0m0s'],
+            'authority' => ['provisioners' => $prov, 'backdate' => '1m0s'],
+            'tls' => ['cipherSuites' => ['TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256',
+                'TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256', 'TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256',
+                'TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384', 'TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256'],
+                'minVersion' => 1.2, 'maxVersion' => 1.3, 'renegotiation' => false],
+        ];
+    }
+}

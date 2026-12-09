@@ -1,0 +1,25 @@
+# RzPKI - portal (PHP 8.3 + Apache)
+[Unit]
+Description=RzPKI portal
+After=rzpki-db.service rzpki-agent.service
+Requires=rzpki-db.service
+
+[Container]
+Image=localhost/rzpki-portal:latest
+ContainerName=rzpki-portal
+Network=rzpki.network
+PublishPort=80:8080
+PublishPort=443:8443
+Volume=rzpki-portal:/var/lib/rzpki:Z
+Volume=%h/.local/share/rzpki/run:/run/rzpki
+Volume=%h/.local/share/rzpki/downloads:/var/www/downloads:ro,z
+EnvironmentFile=%h/.config/rzpki/portal.env
+# De agent-socket is een host-socket; SELinux-labeling uit voor alleen deze container
+SecurityLabelDisable=true
+NoNewPrivileges=true
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target
