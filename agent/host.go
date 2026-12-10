@@ -5,10 +5,16 @@ package main
 // getest kan worden. De productie-binary bevat dev.go niet.
 
 import (
+	"bytes"
+	"context"
+	"io"
+	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 var (
@@ -55,6 +61,40 @@ var (
 		return out, err
 	}
 
+	// ---- backup en herstel (streams, zodat grote volumes niet in het geheugen hoeven)
+	dbDump = func(db string, w io.Writer) error {
+		return runStream(nil, w, "podman", "exec", "rzpki-db", "sh", "-c",
+			`exec mariadb-dump -uroot -p"$MARIADB_ROOT_PASSWORD" --single-transaction --routines --triggers --add-drop-database --databases "$0"`, db)
+	}
+	// dbDumpRows: alleen de rijen (INSERT IGNORE) van enkele tabellen, om ze later samen te voegen.
+	dbDumpRows = func(db string, tables []string, w io.Writer) error {
+		args := []string{"exec", "rzpki-db", "sh", "-c",
+			`exec mariadb-dump -uroot -p"$MARIADB_ROOT_PASSWORD" --single-transaction --no-create-info --insert-ignore --skip-add-locks --skip-disable-keys "$0" "$@"`, db}
+		return runStream(nil, w, "podman", append(args, tables...)...)
+	}
+	dbLoad = func(r io.Reader) error {
+		return runStream(r, io.Discard, "podman", "exec", "-i", "rzpki-db", "sh", "-c", `exec mariadb -uroot -p"$MARIADB_ROOT_PASSWORD"`)
+	}
+	dbQuery = func(sql string) (string, error) {
+		var out bytes.Buffer
+		err := runStream(strings.NewReader(sql), &out, "podman", "exec", "-i", "rzpki-db", "sh", "-c", `exec mariadb -uroot -p"$MARIADB_ROOT_PASSWORD" -N -B`)
+		return out.String(), err
+	}
+	volumeExists = func(name string) bool {
+		_, err := run("", "podman", "volume", "exists", name)
+		return err == nil
+	}
+	volumeExport = func(name string, w io.Writer) error {
+		return runStream(nil, w, "podman", "volume", "export", name)
+	}
+	volumeReplace = func(name string, r io.Reader) error {
+		_, _ = run("", "podman", "volume", "rm", "-f", name)
+		if _, err := run("", "podman", "volume", "create", name); err != nil {
+			return err
+		}
+		return runStream(r, io.Discard, "podman", "volume", "import", name, "-")
+	}
+
 	portalReloadCmd = func() error {
 		_, err := run("", "podman", "exec", "rzpki-portal", "apachectl", "-k", "graceful")
 		return err
@@ -77,4 +117,25 @@ func podmanState(name string) string {
 		return "absent"
 	}
 	return strings.TrimSpace(out)
+}
+
+// runStream: als run(), maar met stdin/stdout als stroom (voor dumps en volumes).
+func runStream(stdin io.Reader, stdout io.Writer, name string, args ...string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Stdin = stdin
+	cmd.Stdout = stdout
+	var errb bytes.Buffer
+	cmd.Stderr = &errb
+	err := cmd.Run()
+	log.Printf("exec %s %s -> err=%v", name, strings.Join(redact(args), " "), err)
+	if err != nil {
+		msg := strings.TrimSpace(errb.String())
+		if len(msg) > 600 {
+			msg = msg[len(msg)-600:]
+		}
+		return fail("%s mislukt: %s", name, msg)
+	}
+	return nil
 }

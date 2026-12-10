@@ -1,0 +1,411 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  rzpki-ops — root-helper van Rz//PKI voor updates en backups
+#
+#  Het portal (via de agent, gebruiker rzpki) zet alleen een opdracht klaar uit een vaste lijst;
+#  dit script controleert die opnieuw en voert hem uit. Planning en doellocatie staan in
+#  ~rzpki/.config/rzpki/ops.json (ingesteld in het portal).
+#
+#  Gebruik (als root):
+#    rzpki-ops status                 versie, laatste opdracht
+#    rzpki-ops check                  zoeken naar een nieuwe versie (git-tags vX.Y.Z)
+#    rzpki-ops update [vX.Y.Z]        bijwerken (standaard: nieuwste); bij een fout terug naar de oude versie
+#    rzpki-ops backup [full|db]       backup maken en naar de doellocatie kopiëren
+#    rzpki-ops list-remote            backups op de doellocatie tonen
+#    rzpki-ops fetch <bestand>        backup van de doellocatie naar de server halen
+#    rzpki-ops test-target            doellocatie testen
+#    rzpki-ops run | tick             (systemd) opdracht van het portal | planning, elke 5 minuten
+# =============================================================================
+set -uo pipefail
+umask 027
+
+# Draai vanuit een kopie: install.sh kan dit bestand tijdens een update vervangen.
+if [[ "${RZPKI_OPS_COPY:-}" != "1" ]]; then
+  [[ $EUID -eq 0 ]] || { echo "Draai als root" >&2; exit 1; }
+  tmp=$(mktemp /run/rzpki-ops.XXXXXX); cp "$0" "$tmp"; chmod 700 "$tmp"
+  RZPKI_OPS_COPY=1 RZPKI_OPS_SELF="$tmp" exec bash "$tmp" "$@"
+fi
+trap 'rm -f "${RZPKI_OPS_SELF:-}"' EXIT
+
+CONF=${RZPKI_OPS_CONF:-/etc/rzpki/ops.conf}
+REPO=/opt/rzpki; SVC_USER=rzpki; STATE=/var/lib/rzpki-ops; HOME_SVC=""
+HEALTH_URL=https://127.0.0.1/healthz; CA_HEALTH_URL=https://127.0.0.1:9000/health
+# shellcheck disable=SC1090
+[[ -f $CONF && $(stat -c %u "$CONF") == 0 ]] && . "$CONF"
+UID_SVC=$(id -u "$SVC_USER"); GID_SVC=$(id -g "$SVC_USER")
+H=${HOME_SVC:-$(getent passwd "$SVC_USER" | cut -d: -f6)}
+AGENT="$H/.local/bin/rzpki-agent"
+REQ="$H/.local/share/rzpki/ops/request.json"
+OPSJSON="$H/.config/rzpki/ops.json"
+BKDIR="$H/.local/share/rzpki/backups"
+RUNDIR="$H/.local/share/rzpki/run"
+MNT=/run/rzpki-ops/mnt
+TAG_RE='^v[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$'
+NAME_RE='^[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.rzbak$'
+install -d -m 750 -o root -g "$GID_SVC" "$STATE" "$STATE/log"
+install -d -m 700 "$STATE/snapshot" /run/rzpki-ops
+
+ID=""; OP=""; LOG=/dev/null; BY=""
+as_user() { (cd /tmp && runuser -u "$SVC_USER" -- env XDG_RUNTIME_DIR="/run/user/$UID_SVC" \
+  DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$UID_SVC/bus" HOME="$H" "$@"); }
+log() { printf '%s %s\n' "$(date '+%H:%M:%S')" "$*" | tee -a "$LOG" >&2; }
+jstr() { jq -Rn --arg v "$1" '$v'; }
+
+# ------------------------------------------------------------------ status
+status_write() { # state step msg
+  local now; now=$(date +%s)
+  jq -n --arg id "$ID" --arg op "$OP" --arg state "$1" --arg step "$2" --arg msg "${3:-}" --arg by "$BY" \
+     --argjson at "$now" --argjson started "${STARTED:-$now}" \
+     '{id:$id, op:$op, state:$state, step:$step, msg:$msg, by:$by, at:$at, started:$started}' > "$STATE/status.json.tmp"
+  chmod 644 "$STATE/status.json.tmp"; mv "$STATE/status.json.tmp" "$STATE/status.json"
+}
+step() { log "==> $*"; status_write running "$*"; }
+finish() { # state msg
+  status_write "$1" "" "$2"
+  jq -c . "$STATE/status.json" >> "$STATE/history.jsonl"; chmod 644 "$STATE/history.jsonl"
+  tail -n 200 "$STATE/history.jsonl" > "$STATE/history.tmp" && mv "$STATE/history.tmp" "$STATE/history.jsonl"
+  log "Klaar: $1 ${2:-}"
+  ls -1t "$STATE"/log/*.log 2>/dev/null | tail -n +101 | xargs -r rm -f
+}
+begin() { # op [id]
+  OP=$1; ID=${2:-"$(date +%Y%m%d-%H%M%S)-$(openssl rand -hex 6)"}; STARTED=$(date +%s)
+  LOG="$STATE/log/$ID.log"; : > "$LOG"; chown root:"$GID_SVC" "$LOG"; chmod 640 "$LOG"
+}
+maintenance() { # on|off [titel]
+  if [[ $1 == on ]]; then
+    as_user sh -c "printf '%s' '{\"kind\":\"ops\",\"title\":\"$2\",\"since\":$(date +%s)}' > '$RUNDIR/maintenance'"
+  else
+    as_user rm -f "$RUNDIR/maintenance"
+  fi
+}
+
+# ------------------------------------------------------------------ configuratie (ops.json, van rzpki)
+OPSCFG='{}'
+load_cfg() {
+  OPSCFG='{}'
+  if [[ -f $OPSJSON && ! -L $OPSJSON && $(stat -c %U "$OPSJSON") == "$SVC_USER" ]]; then
+    OPSCFG=$(head -c 65536 "$OPSJSON" | jq -c . 2>/dev/null || echo '{}')
+  fi
+}
+cfg() { jq -r "$1 // empty" <<<"$OPSCFG"; }
+
+# ------------------------------------------------------------------ versies
+check() {
+  log "Zoeken naar updates in $REPO"
+  git -C "$REPO" fetch --quiet --tags --prune --prune-tags origin >>"$LOG" 2>&1 || { log "git fetch mislukt"; return 1; }
+  local cur cur_tag latest avail=false changes='[]' notes=""
+  cur=$(git -C "$REPO" describe --tags --always 2>/dev/null)
+  cur_tag=$(git -C "$REPO" describe --tags --exact-match 2>/dev/null || true)
+  latest=$(git -C "$REPO" tag -l 'v*' --sort=-v:refname | grep -E "$TAG_RE" | head -1 || true)
+  if [[ -n $latest ]] && ! git -C "$REPO" merge-base --is-ancestor "$latest" HEAD 2>/dev/null; then
+    avail=true
+    changes=$(git -C "$REPO" log --no-merges --format='%h%x09%s' "HEAD..$latest" | head -60 | jq -R -s -c 'split("\n") | map(select(length>0) | split("\t") | {hash:.[0], subject:.[1]})')
+    notes=$(git -C "$REPO" tag -l --format='%(contents)' "$latest" | head -c 4000)
+  fi
+  jq -n --arg cur "$cur" --arg tag "$cur_tag" --arg latest "$latest" --argjson avail "$avail" --argjson changes "$changes" \
+     --arg notes "$notes" --argjson at "$(date +%s)" \
+     '{current:$cur, current_tag:$tag, latest:$latest, available:$avail, changes:$changes, notes:$notes, checked:$at}' > "$STATE/version.json"
+  chmod 644 "$STATE/version.json"
+  log "Huidig: $cur · nieuwste release: ${latest:-geen} · update: $avail"
+}
+
+health() { # seconden
+  local end=$(( $(date +%s) + $1 ))
+  while (( $(date +%s) < end )); do
+    sleep "${HEALTH_SLEEP:-5}"
+    [[ $(curl -sk -o /dev/null -w '%{http_code}' --max-time 5 "$HEALTH_URL") == 200 ]] || continue
+    if [[ -f $H/.config/containers/systemd/rzpki-ca.container ]]; then
+      curl -sk --max-time 5 "$CA_HEALTH_URL" | grep -q ok || continue
+    fi
+    return 0
+  done
+  return 1
+}
+
+update() { # tag
+  local tag=$1 prev prevdesc code snap="$STATE/snapshot/voor-update.rzbak"
+  [[ $tag =~ $TAG_RE ]] || { finish failed "Ongeldige versie: $tag"; return 1; }
+  git -C "$REPO" fetch --quiet --tags origin >>"$LOG" 2>&1
+  git -C "$REPO" rev-parse -q --verify "refs/tags/$tag^{commit}" >/dev/null || { finish failed "Versie $tag bestaat niet"; return 1; }
+  if git -C "$REPO" merge-base --is-ancestor "$tag" HEAD; then finish failed "$tag is niet nieuwer dan de huidige versie"; return 1; fi
+  if [[ -n $(git -C "$REPO" status --porcelain --untracked-files=no) ]]; then
+    finish failed "Er zijn lokale wijzigingen in $REPO; update afgebroken (git status)"; return 1
+  fi
+  prev=$(git -C "$REPO" rev-parse HEAD); prevdesc=$(git -C "$REPO" describe --tags --always)
+  log "Bijwerken van $prevdesc naar $tag"
+  maintenance on "Bijwerken naar $tag"
+
+  step "Vangnet maken (database en config)"
+  code=$(openssl rand -hex 32)
+  if ! RZPKI_SNAP=$code as_user env RZPKI_SNAP="$code" "$AGENT" backup create --type full --label voor-update --secret-env RZPKI_SNAP --out - > "$snap.part" 2>>"$LOG"; then
+    rm -f "$snap.part"; maintenance off; finish failed "Vangnet maken mislukt; er is niets veranderd"; return 1
+  fi
+  mv "$snap.part" "$snap"; printf '%s' "$code" > "$STATE/snapshot/voor-update.code"; chmod 600 "$STATE/snapshot/"*
+  if [[ -f $H/.config/rzpki/backup.pub ]]; then
+    as_user "$AGENT" backup create --type full --label voor-update >>"$LOG" 2>&1 || log "Let op: extra backup met je herstelsleutel mislukt"
+  fi
+
+  step "Nieuwe versie ophalen ($tag)"
+  if ! git -C "$REPO" -c advice.detachedHead=false checkout --quiet --detach "$tag" >>"$LOG" 2>&1; then
+    maintenance off; finish failed "git checkout $tag mislukt; er is niets veranderd"; return 1
+  fi
+  step "Installeren (images bouwen, diensten herstarten)"
+  local ok=1
+  (cd "$REPO" && bash ./install.sh --update) >>"$LOG" 2>&1 || { ok=0; log "install.sh gaf een fout"; }
+  if (( ok )); then
+    step "Controleren of alles werkt"
+    health 240 || { ok=0; log "Portal of CA reageert niet goed na de update"; }
+  fi
+  if (( ok )); then
+    maintenance off; check || true
+    finish ok "Bijgewerkt van $prevdesc naar $tag"; return 0
+  fi
+
+  step "Terugzetten naar $prevdesc"
+  git -C "$REPO" -c advice.detachedHead=false checkout --quiet --detach "$prev" >>"$LOG" 2>&1
+  (cd "$REPO" && bash ./install.sh --update) >>"$LOG" 2>&1 || log "install.sh (terugzetten) gaf een fout"
+  step "Database van vóór de update terugzetten"
+  as_user env RZPKI_BACKUP_CODE="$code" "$AGENT" backup restore --type db --keep=true --safety=false --in - < "$snap" >>"$LOG" 2>&1 \
+    || log "Database terugzetten mislukt; vangnet staat in $snap (code: $STATE/snapshot/voor-update.code)"
+  maintenance off
+  if health 180; then
+    check || true; finish rolled_back "Update naar $tag mislukt; teruggezet naar $prevdesc. Zie het log."
+  else
+    finish failed "Update naar $tag mislukt en het terugzetten werkt nog niet goed. Zie het log en de README (herstel)."
+  fi
+  return 1
+}
+
+# ------------------------------------------------------------------ doellocatie
+TGT=""; TDIR=""; SFTP=()
+target_open() {
+  load_cfg
+  TGT=$(cfg .target.type); TGT=${TGT:-none}
+  local host share user pass dom port rdir
+  host=$(cfg .target.host); share=$(cfg .target.share); user=$(cfg .target.user); pass=$(cfg .target.pass)
+  dom=$(cfg .target.domain); port=$(cfg .target.port); rdir=$(cfg .target.remote_dir)
+  [[ $rdir == *..* ]] && { log "Ongeldige map"; return 1; }
+  case $TGT in
+    none) return 0 ;;
+    dir)
+      TDIR=$(cfg .target.path)
+      [[ $TDIR == /* && $TDIR != *..* ]] || { log "Ongeldige map"; return 1; }
+      if [[ ! -d $TDIR ]]; then install -d -m 700 -o "$SVC_USER" -g "$GID_SVC" "$TDIR" || return 1; fi
+      as_user test -w "$TDIR" || { log "Gebruiker $SVC_USER mag niet schrijven in $TDIR (chown $SVC_USER $TDIR)"; return 1; } ;;
+    smb|nfs)
+      mountpoint -q "$MNT" && umount "$MNT"
+      install -d -m 700 "$MNT"
+      if [[ $TGT == smb ]]; then
+        command -v mount.cifs >/dev/null || { log "cifs-utils ontbreekt (dnf install cifs-utils)"; return 1; }
+        local cred=/run/rzpki-ops/smb.cred
+        ( umask 077; printf 'username=%s\npassword=%s\n' "$user" "$pass" > "$cred"; [[ -n $dom ]] && printf 'domain=%s\n' "$dom" >> "$cred" )
+        local o="credentials=$cred,uid=$UID_SVC,gid=$GID_SVC,file_mode=0600,dir_mode=0700,nosuid,nodev,noexec"
+        [[ -n $port && $port != 0 ]] && o+=",port=$port"
+        mount -t cifs "//$host/$share" "$MNT" -o "$o" >>"$LOG" 2>&1; local rc=$?; rm -f "$cred"
+        (( rc == 0 )) || { log "SMB-share //$host/$share koppelen mislukt (gebruiker, wachtwoord, share?)"; return 1; }
+      else
+        command -v mount.nfs >/dev/null || { log "nfs-utils ontbreekt (dnf install nfs-utils)"; return 1; }
+        mount -t nfs "$host:$share" "$MNT" -o soft,timeo=150,retrans=2,nosuid,nodev,noexec >>"$LOG" 2>&1 \
+          || { log "NFS-export $host:$share koppelen mislukt"; return 1; }
+      fi
+      TDIR="$MNT${rdir:+/$rdir}"
+      if [[ ! -d $TDIR ]]; then as_user mkdir -p "$TDIR" 2>>"$LOG" || mkdir -p "$TDIR" || { log "Map $rdir maken mislukt"; return 1; }; fi
+      if ! as_user test -w "$TDIR"; then
+        [[ $TGT == nfs ]] && log "Gebruiker $SVC_USER (uid $UID_SVC) mag niet schrijven op de NFS-export; geef die uid schrijfrechten of gebruik mapall op de NAS"
+        [[ $TGT == smb ]] && log "Geen schrijfrechten op de share"
+        return 1
+      fi ;;
+    sftp)
+      local key="$H/.config/rzpki/backup_ed25519"
+      [[ -f $key ]] || { log "Nog geen SSH-sleutel; maak die aan in het portal (Backup → Locatie)"; return 1; }
+      SFTP=(sftp -q -b - -i "$key" -o BatchMode=yes -o StrictHostKeyChecking=accept-new
+            -o "UserKnownHostsFile=$H/.config/rzpki/backup_known_hosts" -o ConnectTimeout=15 -P "${port:-22}" "$user@$host")
+      TDIR=${rdir:-.} ;;
+    *) log "Onbekende doellocatie $TGT"; return 1 ;;
+  esac
+}
+target_close() { mountpoint -q "$MNT" && umount "$MNT" 2>/dev/null; rm -f /run/rzpki-ops/smb.cred; return 0; }
+sftp_do() { printf '%s\n' "$@" | as_user "${SFTP[@]}" 2>>"$LOG"; }
+
+target_list() { # namen, oud → nieuw (op tijdstempel in de naam)
+  case $TGT in
+    sftp) sftp_do "cd \"$TDIR\"" "ls -1" | tr -d '\r' | sed 's#.*/##' ;;
+    *)    as_user ls -1 "$TDIR" ;;
+  esac | grep -E "$NAME_RE" | grep -E '^rzpki-' | sed -E 's/^(rzpki-[a-z]+-)([0-9]{8}-[0-9]{6})(.*)$/\2 \1\2\3/' | sort | cut -d' ' -f2
+}
+target_put() { # pad
+  local f=$1 n; n=$(basename "$1")
+  case $TGT in
+    sftp) sftp_do "-mkdir \"$TDIR\"" "cd \"$TDIR\"" "put \"$f\" \".$n.part\"" "rename \".$n.part\" \"$n\"" >/dev/null ;;
+    *)    as_user cp "$f" "$TDIR/.$n.part" && as_user mv "$TDIR/.$n.part" "$TDIR/$n" ;;
+  esac
+}
+target_prune() { # aantal
+  local keep=$1; mapfile -t all < <(target_list)
+  local n=${#all[@]} i
+  for (( i=0; i < n-keep; i++ )); do
+    log "Oude backup op doellocatie verwijderd: ${all[i]}"
+    case $TGT in
+      sftp) sftp_do "cd \"$TDIR\"" "rm \"${all[i]}\"" >/dev/null ;;
+      *)    as_user rm -f "$TDIR/${all[i]}" ;;
+    esac
+  done
+}
+
+# ------------------------------------------------------------------ backups
+backup() { # type label
+  local typ=$1 label=${2:-} f keep keepl
+  [[ $typ == full || $typ == db ]] || { finish failed "Ongeldig backuptype"; return 1; }
+  [[ -f $H/.config/rzpki/backup.pub ]] || { finish failed "Er is nog geen herstelsleutel ingesteld (portal → Backup)"; return 1; }
+  load_cfg; keep=$(cfg .backup.keep); keepl=$(cfg .backup.keep_local)
+  step "Backup maken ($typ)"
+  f=$(as_user "$AGENT" backup create --type "$typ" ${label:+--label "$label"} 2>>"$LOG") || { finish failed "Backup maken mislukt (zie log)"; return 1; }
+  log "Gemaakt: $(basename "$f") ($(du -h "$f" | cut -f1))"
+  as_user "$AGENT" backup prune --keep-last "${keepl:-3}" >>"$LOG" 2>&1
+  if [[ $(cfg .target.type) != "" && $(cfg .target.type) != none ]]; then
+    step "Kopiëren naar de doellocatie"
+    if ! target_open || ! target_put "$f"; then
+      target_close; finish failed "Backup $(basename "$f") staat op de server, maar kopiëren naar de doellocatie mislukte (zie log)"; return 1
+    fi
+    target_prune "${keep:-7}"; target_close
+    finish ok "Backup $(basename "$f") gemaakt en gekopieerd naar de doellocatie"
+  else
+    finish ok "Backup $(basename "$f") gemaakt (alleen op de server; stel een doellocatie in)"
+  fi
+}
+
+list_remote() {
+  local items='[]' err=""
+  if target_open && [[ $TGT != none ]]; then
+    items=$(target_list | jq -R -s -c 'split("\n") | map(select(length>0))') || err="Lijst ophalen mislukt"
+  else
+    [[ $TGT == none ]] && err="Geen doellocatie ingesteld" || err="Doellocatie niet bereikbaar (zie log)"
+  fi
+  target_close
+  jq -n --argjson items "$items" --arg err "$err" --arg t "$TGT" --argjson at "$(date +%s)" '{target:$t, items:$items, error:$err, at:$at}' > "$STATE/remote.json"
+  chmod 644 "$STATE/remote.json"
+  [[ -z $err ]] && finish ok "$(jq length <<<"$items") backup(s) op de doellocatie" || finish failed "$err"
+}
+
+fetch() { # naam
+  local n=$1
+  [[ $n =~ $NAME_RE ]] || { finish failed "Ongeldige naam"; return 1; }
+  step "Ophalen: $n"
+  target_open && [[ $TGT != none ]] || { target_close; finish failed "Doellocatie niet bereikbaar"; return 1; }
+  as_user mkdir -p "$BKDIR"
+  local ok=0
+  case $TGT in
+    sftp) sftp_do "cd \"$TDIR\"" "get \"$n\" \"$BKDIR/.$n.part\"" >/dev/null && ok=1 ;;
+    *)    as_user cp "$TDIR/$n" "$BKDIR/.$n.part" && ok=1 ;;
+  esac
+  target_close
+  (( ok )) && as_user mv "$BKDIR/.$n.part" "$BKDIR/$n" && { finish ok "$n staat op de server en kan teruggezet worden"; return 0; }
+  as_user rm -f "$BKDIR/.$n.part"; finish failed "Ophalen van $n mislukt"
+}
+
+test_target() {
+  step "Doellocatie testen"
+  if target_open; then
+    if [[ $TGT == none ]]; then target_close; finish failed "Geen doellocatie ingesteld"; return 1; fi
+    local t; t=$(mktemp /run/rzpki-ops/test.XXXXXX); echo "Rz//PKI test $(date)" > "$t"; chown "$SVC_USER" "$t"
+    local n="rzpki-test-$(date +%s).txt"
+    case $TGT in
+      sftp) sftp_do "-mkdir \"$TDIR\"" "cd \"$TDIR\"" "put \"$t\" \"$n\"" "rm \"$n\"" >/dev/null ;;
+      *)    as_user cp "$t" "$TDIR/$n" && as_user rm -f "$TDIR/$n" ;;
+    esac; local rc=$?
+    rm -f "$t"; target_close
+    (( rc == 0 )) && { finish ok "Doellocatie werkt: schrijven en verwijderen gelukt"; return 0; }
+    finish failed "Schrijven op de doellocatie mislukt (zie log)"; return 1
+  fi
+  target_close; finish failed "Doellocatie niet bereikbaar (zie log)"; return 1
+}
+
+# ------------------------------------------------------------------ opdracht van het portal
+run_request() {
+  [[ -f $REQ && ! -L $REQ ]] || return 0
+  if [[ $(stat -c %U "$REQ") != "$SVC_USER" ]]; then rm -f "$REQ"; return 0; fi
+  local j; j=$(head -c 4096 "$REQ" | jq -c . 2>/dev/null || echo '{}'); rm -f "$REQ"
+  local id op tag typ label name
+  id=$(jq -r '.id // ""' <<<"$j"); op=$(jq -r '.op // ""' <<<"$j"); tag=$(jq -r '.tag // ""' <<<"$j")
+  typ=$(jq -r '.type // ""' <<<"$j"); label=$(jq -r '.label // ""' <<<"$j"); name=$(jq -r '.name // ""' <<<"$j")
+  BY=$(jq -r '.by // ""' <<<"$j"); [[ $BY =~ ^[a-z0-9._-]{0,32}$ ]] || BY=""
+  [[ $id =~ ^[0-9]{8}-[0-9]{6}-[0-9a-f]{12}$ ]] || return 0
+  [[ $label =~ ^[a-z0-9-]{0,24}$ ]] || label=""
+  begin "$op" "$id"
+  log "Opdracht van het portal: $op ${tag}${typ}${name} (door ${BY:-?})"
+  case $op in
+    check)       step "Zoeken naar updates"; check && finish ok "Controle op updates klaar" || finish failed "Zoeken naar updates mislukt" ;;
+    update)      update "$tag" ;;
+    backup)      backup "$typ" "${label:-handmatig}" ;;
+    list-remote) step "Backups op de doellocatie ophalen"; list_remote ;;
+    fetch)       fetch "$name" ;;
+    test-target) test_target ;;
+    *)           finish failed "Onbekende opdracht" ;;
+  esac
+}
+
+# ------------------------------------------------------------------ planning
+sched_get() { jq -r ".$1 // empty" "$STATE/sched.json" 2>/dev/null; }
+sched_set() { local s; s=$(jq -c --arg k "$1" --arg v "$2" '.[$k]=$v' "$STATE/sched.json" 2>/dev/null || jq -nc --arg k "$1" --arg v "$2" '{($k):$v}')
+  printf '%s' "$s" > "$STATE/sched.json"; chmod 644 "$STATE/sched.json"; }
+due() { # HH:MM tz → binnen het uur ná het tijdstip
+  local t=$1 tz=$2 now m
+  [[ $t =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || return 1
+  now=$(TZ=$tz date +%H:%M); m=$(( 10#${now%:*} * 60 + 10#${now#*:} - (10#${t%:*} * 60 + 10#${t#*:}) ))
+  (( m >= 0 && m < 60 ))
+}
+
+tick() {
+  run_request
+  load_cfg
+  local tz today dow
+  tz=$(cfg .tz); [[ $tz =~ ^[A-Za-z]+(/[A-Za-z0-9_+-]+){0,2}$ ]] || tz=Europe/Amsterdam
+  today=$(TZ=$tz date +%F); dow=$(TZ=$tz date +%u)
+  # elke 6 uur kijken of er een nieuwe versie is
+  local checked; checked=$(jq -r '.checked // 0' "$STATE/version.json" 2>/dev/null || echo 0)
+  if (( $(date +%s) - ${checked:-0} > 21600 )); then
+    LOG=/dev/null; check >/dev/null 2>&1 || true
+  fi
+  if [[ $(cfg .backup.auto) == true ]] && due "$(cfg .backup.time)" "$tz" && [[ $(sched_get backup) != "$today" ]]; then
+    if [[ $(cfg .backup.freq) != weekly || $dow == "$(cfg .backup.weekday)" ]]; then
+      sched_set backup "$today"; BY=planning
+      begin backup "auto-backup-$(date +%Y%m%d-%H%M)"; backup "$(cfg .backup.type)" gepland
+    fi
+  fi
+  if [[ $(cfg .update.auto) == true ]] && due "$(cfg .update.time)" "$tz" && [[ $(sched_get update) != "$today" ]]; then
+    sched_set update "$today"; BY=planning
+    begin update "auto-update-$(date +%Y%m%d-%H%M)"
+    local latest
+    if check && [[ $(jq -r .available "$STATE/version.json") == true ]] \
+       && latest=$(jq -r .latest "$STATE/version.json") && [[ $(sched_get update_failed) != "$latest" ]]; then
+      # een release die al eens mislukte, probeert de planning niet elke nacht opnieuw (handmatig kan wel)
+      update "$latest" || sched_set update_failed "$latest"
+    else
+      rm -f "$LOG"
+    fi
+  fi
+  # meldingen en onderhoud van het portal (mail bij nieuwe versie, mislukte backup, …)
+  as_user podman exec -u www-data rzpki-portal php /var/www/rzpki/bin/cron.php >/dev/null 2>&1 || true
+}
+
+# ------------------------------------------------------------------ hoofdprogramma
+exec 9>/run/rzpki-ops.lock
+cmd=${1:-status}; shift || true
+case $cmd in
+  run|tick) flock -n 9 || exit 0 ;;
+  status)   ;;
+  *)        flock -n 9 || { echo "Er loopt al een opdracht; probeer het zo opnieuw." >&2; exit 1; } ;;
+esac
+case $cmd in
+  run)         run_request ;;
+  tick)        tick ;;
+  check)       begin check; check ;;
+  update)      begin update; BY=root; check >/dev/null 2>&1; t=${1:-$(jq -r '.latest // ""' "$STATE/version.json")}
+               [[ -n $t ]] || { echo "Geen release gevonden" >&2; exit 1; }; update "$t" ;;
+  backup)      begin backup; BY=root; backup "${1:-full}" handmatig ;;
+  list-remote) begin list-remote; BY=root; list_remote; jq -r '.items[]?' "$STATE/remote.json" ;;
+  fetch)       begin fetch; BY=root; fetch "${1:-}" ;;
+  test-target) begin test-target; BY=root; test_target ;;
+  status)      jq . "$STATE/version.json" 2>/dev/null; jq . "$STATE/status.json" 2>/dev/null ;;
+  *)           sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

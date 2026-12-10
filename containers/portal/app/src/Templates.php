@@ -37,7 +37,7 @@ final class Templates
         return [
             'slug' => '', 'name' => '', 'description' => '', 'active' => true,
             'roles' => ['requester', 'approver', 'admin'], 'allow_users' => [], 'deny_users' => [],
-            'approval' => 'manual',
+            'approval' => 'manual', 'requestable' => true,
             'days' => 365, 'max_days' => 365, 'warn_days' => 30,
             'eku' => ['serverAuth'],
             'san' => ['dns' => true, 'ip' => true, 'email' => false, 'required' => true, 'cn_as_san' => true, 'wildcard' => false],
@@ -170,7 +170,10 @@ final class Templates
         return $names[$slug] ?? (['web' => 'Web', 'client' => 'Client', 'code' => 'Code signing'][$slug] ?? $slug);
     }
 
-    /** Mag $u dit template gebruiken? Per rol, met uitzonderingen per gebruiker (toestaan / weigeren). */
+    /**
+     * Mag $u dit template gebruiken? Per rol, met uitzonderingen per gebruiker (toestaan / weigeren),
+     * plus toegang die een beheerder op verzoek heeft gegeven (eventueel tijdelijk).
+     */
     public static function allowed(array $t, array $u): bool
     {
         if (!$t['active']) {
@@ -179,7 +182,16 @@ final class Templates
         if (in_array($u['username'], $t['allow_users'], true)) {
             return true;
         }
-        return in_array($u['role'], $t['roles'], true) && !in_array($u['username'], $t['deny_users'], true);
+        if (in_array($u['username'], $t['deny_users'], true)) {
+            return false;
+        }
+        return in_array($u['role'], $t['roles'], true) || TemplateAccess::granted((int)$t['id'], $u['username']);
+    }
+
+    /** Mag $u toegang tot dit template aanvragen? Niet als hij expliciet is uitgesloten. */
+    public static function requestable(array $t, array $u): bool
+    {
+        return $t['active'] && $t['requestable'] && !in_array($u['username'], $t['deny_users'], true) && !self::allowed($t, $u);
     }
 
     /** @return array<int, array> templates die $u mag gebruiken */
@@ -279,6 +291,7 @@ final class Templates
         } elseif ($t['key_source'] === 'csr') {
             $t['export'] = 'none';
         }
+        $t['requestable'] = isset($p['requestable']);
         $t['win_noexport'] = isset($p['win_noexport']);
         $t['aia'] = isset($p['aia']);
         foreach (self::DL as $k) {
@@ -408,5 +421,169 @@ final class Templates
         $short = ['serverAuth' => 'server', 'clientAuth' => 'client', 'codeSigning' => 'code signing',
             'emailProtection' => 'S/MIME', 'timeStamping' => 'tijdstempel'];
         return implode(' + ', array_map(fn($e) => $short[$e] ?? $e, $t['eku']));
+    }
+}
+
+/**
+ * Toegangsverzoeken voor templates: een gebruiker vraagt toegang aan, alleen een beheerder beslist.
+ * Toegang kan een vervaldatum hebben en altijd worden ingetrokken. Alles staat in de auditlog.
+ */
+final class TemplateAccess
+{
+    public const STATUS = ['pending' => 'aangevraagd', 'approved' => 'toegekend', 'rejected' => 'afgewezen',
+        'revoked' => 'ingetrokken', 'withdrawn' => 'teruggetrokken'];
+
+    private static ?array $grantCache = null;
+
+    public static function granted(int $tplId, string $user): bool
+    {
+        if (self::$grantCache === null) {
+            self::$grantCache = [];
+            try {
+                $st = App::$db->prepare("SELECT template_id, username FROM template_access WHERE status = 'approved'
+                    AND (expires_at IS NULL OR expires_at > ?)");
+                $st->execute([time()]);
+                foreach ($st as $r) {
+                    self::$grantCache[$r['template_id'] . '/' . $r['username']] = true;
+                }
+            } catch (\Throwable) {
+            }
+        }
+        return isset(self::$grantCache[$tplId . '/' . $user]);
+    }
+
+    public static function get(int $id): ?array
+    {
+        $st = App::$db->prepare('SELECT * FROM template_access WHERE id = ?');
+        $st->execute([$id]);
+        return $st->fetch() ?: null;
+    }
+
+    /** Lopende verzoeken en actieve toegang van een gebruiker, per template-id. */
+    public static function forUser(string $user): array
+    {
+        $st = App::$db->prepare("SELECT * FROM template_access WHERE username = ? AND (status = 'pending'
+            OR (status = 'approved' AND (expires_at IS NULL OR expires_at > ?)) OR (status = 'rejected' AND decided_at > ?)) ORDER BY id");
+        $st->execute([$user, time(), time() - 14 * 86400]);
+        $out = [];
+        foreach ($st as $r) {
+            $out[(int)$r['template_id']] = $r;
+        }
+        return $out;
+    }
+
+    public static function pending(): array
+    {
+        return App::$db->query("SELECT a.*, t.name AS tpl_name, u.fullname, u.role FROM template_access a
+            JOIN templates t ON t.id = a.template_id LEFT JOIN users u ON u.username = a.username
+            WHERE a.status = 'pending' ORDER BY a.id")->fetchAll();
+    }
+
+    public static function pendingCount(): int
+    {
+        try {
+            return (int)App::$db->query("SELECT COUNT(*) FROM template_access WHERE status = 'pending'")->fetchColumn();
+        } catch (\Throwable) {
+            return 0;
+        }
+    }
+
+    /** Actieve (en recent verlopen) toegang, optioneel voor één template. */
+    public static function grants(?int $tplId = null): array
+    {
+        $sql = "SELECT a.*, t.name AS tpl_name FROM template_access a JOIN templates t ON t.id = a.template_id
+            WHERE a.status = 'approved' AND (a.expires_at IS NULL OR a.expires_at > ?)";
+        $args = [time() - 30 * 86400];
+        if ($tplId) {
+            $sql .= ' AND a.template_id = ?';
+            $args[] = $tplId;
+        }
+        $st = App::$db->prepare($sql . ' ORDER BY t.name, a.username');
+        $st->execute($args);
+        return $st->fetchAll();
+    }
+
+    public static function request(array $t, array $u, string $reason): int
+    {
+        if (!Templates::requestable($t, $u)) {
+            throw new HttpError(403, Templates::allowed($t, $u) ? 'Je hebt al toegang tot dit template.'
+                : 'Voor dit template kun je geen toegang aanvragen.');
+        }
+        $reason = trim(mb_substr($reason, 0, 500));
+        if (mb_strlen($reason) < 3) {
+            throw new HttpError(400, 'Geef kort aan waarvoor je het template nodig hebt.');
+        }
+        $st = App::$db->prepare("SELECT COUNT(*) FROM template_access WHERE template_id = ? AND username = ? AND status = 'pending'");
+        $st->execute([$t['id'], $u['username']]);
+        if ((int)$st->fetchColumn() > 0) {
+            throw new HttpError(409, 'Je hebt al een verzoek voor dit template lopen.');
+        }
+        App::$db->prepare('INSERT INTO template_access(template_id, username, status, reason, created_at) VALUES(?,?,?,?,?)')
+            ->execute([$t['id'], $u['username'], 'pending', $reason, time()]);
+        $id = (int)App::$db->lastInsertId();
+        App::audit('tpl_access_requested', "#$id {$t['slug']}: $reason", $u['username']);
+        Mailer::notify('notify_access', Mailer::roleMails(), "Toegangsverzoek: {$u['username']} wil template \"{$t['name']}\" gebruiken",
+            "{$u['username']}" . ($u['fullname'] ? " ({$u['fullname']})" : '') . " vraagt toegang tot het template \"{$t['name']}\".\n\n"
+            . "Reden: $reason\n\nBeslissen: " . Mailer::link('/templates#toegang'));
+        return $id;
+    }
+
+    /** @param int|null $days geldigheid van de toegang in dagen; null = geen vervaldatum */
+    public static function approve(int $id, string $by, ?int $days, string $note = ''): void
+    {
+        $a = self::open($id);
+        $exp = $days ? time() + $days * 86400 : null;
+        App::$db->prepare("UPDATE template_access SET status = 'approved', decided_by = ?, decided_at = ?, decision_note = ?, expires_at = ? WHERE id = ?")
+            ->execute([$by, time(), mb_substr($note, 0, 300), $exp, $id]);
+        $t = Templates::get((int)$a['template_id']);
+        App::audit('tpl_access_approved', "#$id {$a['username']} → {$t['slug']}" . ($exp ? ' tot ' . fmt_ts($exp, false) : ''), $by);
+        Mailer::notify('notify_access', Mailer::userMail($a['username']), "Toegang gekregen tot template \"{$t['name']}\"",
+            "Je verzoek om het template \"{$t['name']}\" te gebruiken is goedgekeurd door $by."
+            . ($exp ? "\nDe toegang geldt tot " . fmt_ts($exp, false) . '.' : '') . ($note !== '' ? "\nOpmerking: $note" : '')
+            . "\n\nAanvragen: " . Mailer::link('/request?template=' . $t['id']));
+        self::$grantCache = null;
+    }
+
+    public static function reject(int $id, string $by, string $note = ''): void
+    {
+        $a = self::open($id);
+        App::$db->prepare("UPDATE template_access SET status = 'rejected', decided_by = ?, decided_at = ?, decision_note = ? WHERE id = ?")
+            ->execute([$by, time(), mb_substr($note, 0, 300), $id]);
+        $t = Templates::get((int)$a['template_id']);
+        App::audit('tpl_access_rejected', "#$id {$a['username']} → {$t['slug']} $note", $by);
+        Mailer::notify('notify_access', Mailer::userMail($a['username']), "Toegangsverzoek afgewezen: template \"{$t['name']}\"",
+            "Je verzoek om het template \"{$t['name']}\" te gebruiken is afgewezen door $by." . ($note !== '' ? "\nReden: $note" : ''));
+    }
+
+    public static function revoke(int $id, string $by): void
+    {
+        $a = self::get($id);
+        if (!$a || $a['status'] !== 'approved') {
+            throw new HttpError(409, 'Deze toegang is niet (meer) actief.');
+        }
+        App::$db->prepare("UPDATE template_access SET status = 'revoked', decided_by = ?, decided_at = ? WHERE id = ?")
+            ->execute([$by, time(), $id]);
+        $t = Templates::get((int)$a['template_id']);
+        App::audit('tpl_access_revoked', "#$id {$a['username']} → {$t['slug']}", $by);
+        self::$grantCache = null;
+    }
+
+    public static function withdraw(int $id, string $user): void
+    {
+        $a = self::get($id);
+        if (!$a || $a['username'] !== $user || $a['status'] !== 'pending') {
+            throw new HttpError(409, 'Dit verzoek loopt niet (meer).');
+        }
+        App::$db->prepare("UPDATE template_access SET status = 'withdrawn', decided_at = ? WHERE id = ?")->execute([time(), $id]);
+        App::audit('tpl_access_withdrawn', "#$id", $user);
+    }
+
+    private static function open(int $id): array
+    {
+        $a = self::get($id);
+        if (!$a || $a['status'] !== 'pending') {
+            throw new HttpError(409, 'Dit verzoek is al afgehandeld.');
+        }
+        return $a;
     }
 }

@@ -117,3 +117,47 @@ function download_panel(string $mode, string $name, string $keyMode = '', string
         . '<input type="password" name="pfx_password" autocomplete="new-password"></div><div></div></div></div>';
     echo '</div>';
 }
+
+/** Bevestigingsvelden voor ingrijpende acties (wachtwoord, plus authenticator-code als die aan staat). */
+function confirm_fields(array $user): void
+{
+    $totp = Mfa::status($user['username'])['totp']; ?>
+  <div class="row">
+    <div><label>Je wachtwoord <span class="hint">ter bevestiging</span></label><input type="password" name="confirm_password" autocomplete="current-password" required></div>
+    <?php if ($totp): ?><div><label>Code uit je authenticator-app</label><input type="text" name="confirm_totp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]{6,7}" required></div><?php else: ?><div></div><?php endif; ?>
+  </div>
+<?php }
+
+/** Live status van de update/backup-helper (ververst zichzelf zolang er iets loopt). */
+function ops_live(array $ops, array $only, string $base): void
+{
+    $st = $ops['status'] ?? [];
+    $mine = in_array($st['op'] ?? '', $only, true);
+    $running = ($st['state'] ?? '') === 'running' || !empty($ops['pending']);
+    if (!$mine && !$running) {
+        return;
+    }
+    [$lbl, $cls] = Ops::STATES[$st['state'] ?? ''] ?? ['wacht', 'p-mute']; ?>
+<div class="card" id="ops-live" data-running="<?= $running ? '1' : '0' ?>">
+  <h2><?= e(Ops::OPS[$st['op'] ?? ''] ?? 'Opdracht') ?> <span class="pill <?= $cls ?>"><?= !empty($ops['pending']) && ($st['state'] ?? '') !== 'running' ? 'wordt gestart' : e($lbl) ?></span>
+    <span class="small mute"><?= fmt_ts((int)($st['started'] ?? 0)) ?><?= !empty($st['by']) ? ' · ' . e($st['by']) : '' ?></span></h2>
+  <p id="ops-step"><?= e(($st['state'] ?? '') === 'running' ? ($st['step'] ?? '') : ($st['msg'] ?? '')) ?></p>
+  <?php if (!empty($ops['log'])): ?><details<?= ($st['state'] ?? '') === 'failed' || ($st['state'] ?? '') === 'rolled_back' ? ' open' : '' ?>><summary class="small">Log</summary><pre class="logs" id="ops-log"><?= e($ops['log']) ?></pre></details><?php endif; ?>
+</div>
+<?php }
+
+function ops_history(array $ops, array $only, string $base): void
+{
+    $h = array_values(array_filter($ops['history'] ?? [], fn($x) => in_array($x['op'] ?? '', $only, true)));
+    if (!$h) {
+        return;
+    } ?>
+<div class="card"><h2>Geschiedenis</h2><div class="tbl"><table>
+<tr><th>Wanneer</th><th>Wat</th><th>Resultaat</th><th>Door</th><th></th></tr>
+<?php foreach (array_slice($h, 0, 15) as $x): [$lbl, $cls] = Ops::STATES[$x['state'] ?? ''] ?? ['?', 'p-mute']; ?>
+<tr><td class="small" style="white-space:nowrap"><?= fmt_ts((int)($x['started'] ?? 0)) ?></td><td class="small"><?= e(Ops::OPS[$x['op']] ?? $x['op']) ?></td>
+  <td class="small"><span class="pill <?= $cls ?>"><?= e($lbl) ?></span> <?= e($x['msg'] ?? '') ?></td><td class="small"><?= e($x['by'] ?? '') ?></td>
+  <td class="small"><?php if (preg_match('/^[0-9]{8}-[0-9]{6}-[0-9a-f]{12}$|^auto-/', (string)($x['id'] ?? ''))): ?><a href="<?= $base ?>?log=<?= e($x['id']) ?>#ops-live">log</a><?php endif; ?></td></tr>
+<?php endforeach; ?>
+</table></div></div>
+<?php }

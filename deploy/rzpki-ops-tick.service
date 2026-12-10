@@ -1,0 +1,8 @@
+[Unit]
+Description=Rz//PKI: geplande backups, updates en meldingen
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/rzpki-ops tick
+TimeoutStartSec=2h

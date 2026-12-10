@@ -14,6 +14,8 @@ require __DIR__ . '/../src/Qr.php';
 require __DIR__ . '/../src/Mfa.php';
 require __DIR__ . '/../src/KeyVault.php';
 require __DIR__ . '/../src/Templates.php';
+require __DIR__ . '/../src/Mailer.php';
+require __DIR__ . '/../src/Ops.php';
 require __DIR__ . '/../views/_ui.php';
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
@@ -67,7 +69,7 @@ route('GET', '/crl/ica\.crl', function () {
     header('Cache-Control: public, max-age=3600');
     App::download($c, 'ica.crl', 'application/pkix-crl');
 });
-route('GET', '/healthz', fn() => App::json(['ok' => true]));
+route('GET', '/healthz', fn() => App::json(['ok' => (int)App::$db->query('SELECT 1')->fetchColumn() === 1]));
 
 // ====================================================================== eerste setup & login
 route('GET', '/setup', function () {
@@ -473,13 +475,44 @@ route('POST', '/settings', function () {
     }
     $new['mfa_admins'] = isset($_POST['mfa_admins']) ? '1' : '0';
     $new['mfa_all'] = isset($_POST['mfa_all']) ? '1' : '0';
+    if (array_key_exists('smtp_host', $_POST)) {
+        $host = post('smtp_host');
+        if ($host !== '' && !preg_match('/^[A-Za-z0-9.-]{1,253}$|^\[[0-9a-fA-F:.]+\]$/', $host)) {
+            $errors[] = 'SMTP-server: alleen een hostnaam of IP-adres.';
+        }
+        $port = post('smtp_port');
+        if (!preg_match('/^\d{1,5}$/', $port) || (int)$port < 1 || (int)$port > 65535) {
+            $errors[] = 'SMTP-poort: 1 tot 65535.';
+        }
+        $from = post('smtp_from');
+        if ($from !== '' && !filter_var($from, FILTER_VALIDATE_EMAIL)) {
+            $errors[] = 'Afzender: geen geldig e-mailadres.';
+        }
+        if ($host !== '' && $from === '') {
+            $errors[] = 'Vul een afzender in voor de mail.';
+        }
+        $sec = post('smtp_security');
+        $new += ['smtp_host' => $host, 'smtp_port' => $port, 'smtp_from' => $from,
+            'smtp_security' => isset(Mailer::SECURITY[$sec]) ? $sec : 'starttls',
+            'smtp_user' => substr(post('smtp_user'), 0, 190), 'smtp_from_name' => substr(str_replace(["\r", "\n"], '', post('smtp_from_name')), 0, 80),
+            'smtp_verify' => isset($_POST['smtp_verify']) ? '1' : '0'];
+        $pw = (string)($_POST['smtp_pass'] ?? '');
+        if (isset($_POST['smtp_pass_clear'])) {
+            $new['smtp_pass'] = '';
+        } elseif ($pw !== '') {
+            $new['smtp_pass'] = App::seal($pw);
+        }
+        foreach (Mailer::NOTIFY as $k => $_) {
+            $new[$k] = isset($_POST[$k]) ? '1' : '0';
+        }
+    }
     if ($errors) {
         foreach ($errors as $e) {
             App::flash($e, 'err');
         }
         App::flash('Er is niets opgeslagen. Je invoer staat nog in het formulier; pas de fout aan en sla opnieuw op.', 'err');
         $old = [];
-        foreach (SETTING_FIELDS as $k => $_) {
+        foreach (array_merge(array_keys(SETTING_FIELDS), ['smtp_host', 'smtp_port', 'smtp_security', 'smtp_user', 'smtp_from', 'smtp_from_name']) as $k) {
             if (isset($_POST[$k]) && is_string($_POST[$k])) {
                 $old[$k] = substr($_POST[$k], 0, 300);
             }
@@ -489,7 +522,9 @@ route('POST', '/settings', function () {
     }
     $portalChanged = isset($new['portal_sans']) && $new['portal_sans'] !== $s['portal_sans'];
     App::saveSettings($new);
-    App::audit('settings_saved', json_encode($new));
+    $logged = $new;
+    unset($logged['smtp_pass']);
+    App::audit('settings_saved', json_encode($logged));
     App::flash('Instellingen opgeslagen');
     if ($portalChanged && $s['ica_installed'] === '1') {
         try {
@@ -500,6 +535,19 @@ route('POST', '/settings', function () {
             App::flash('Instellingen staan opgeslagen, maar het portal-certificaat kon niet opnieuw worden uitgegeven: '
                 . $e->getMessage() . ' Probeer het later via PKI → Portal-certificaat vernieuwen (de intermediate CA moet draaien).', 'err');
         }
+    }
+    if (($_POST['go'] ?? '') === 'mailtest') {
+        $me = App::user();
+        try {
+            if (!filter_var($me['email'] ?? '', FILTER_VALIDATE_EMAIL)) {
+                throw new \RuntimeException('je account heeft geen e-mailadres (stel het in op Mijn account)');
+            }
+            Mailer::send([$me['email']], 'Testmail van ' . Brand::NAME, "Hallo {$me['username']},\n\nDe mailinstellingen van " . Brand::NAME . " werken.");
+            App::flash('Testmail verstuurd naar ' . $me['email'] . '.');
+        } catch (\Throwable $e) {
+            App::flash('Testmail mislukt: ' . $e->getMessage(), 'err');
+        }
+        redirect('/settings#mail');
     }
     redirect(($_POST['go'] ?? '') === 'pki' ? '/pki' : '/settings');
 });
@@ -853,7 +901,24 @@ route('GET', '/request', function () {
     if (!$sel || !isset($tpls[$sel['id']])) {
         $sel = $tpls ? reset($tpls) : null;
     }
-    App::view('request', ['tpls' => $tpls, 'sel' => $sel]);
+    $acc = TemplateAccess::forUser($u['username']);
+    $others = array_filter(Templates::all(true), fn($t) => Templates::requestable($t, $u));
+    App::view('request', ['tpls' => $tpls, 'sel' => $sel, 'others' => $others, 'acc' => $acc]);
+});
+route('POST', '/request/access/(\d+)', function (string $id) {
+    App::checkCsrf();
+    $u = App::require();
+    $t = Templates::get((int)$id) ?? throw new HttpError(404, 'Template niet gevonden');
+    TemplateAccess::request($t, $u, post('reason'));
+    App::flash("Toegang tot \"{$t['name']}\" aangevraagd. Een beheerder beslist; je ziet het resultaat hier" . (Mailer::configured() ? ' en krijgt een mail.' : '.'));
+    redirect('/request#toegang');
+});
+route('POST', '/request/access/(\d+)/withdraw', function (string $id) {
+    App::checkCsrf();
+    $u = App::require();
+    TemplateAccess::withdraw((int)$id, $u['username']);
+    App::flash('Verzoek ingetrokken.');
+    redirect('/request#toegang');
 });
 route('POST', '/request', function () {
     App::checkCsrf();
@@ -1254,7 +1319,24 @@ route('GET', '/templates', function () {
     foreach (App::$db->query('SELECT template_id, COUNT(*) n FROM requests WHERE template_id IS NOT NULL GROUP BY template_id') as $r) {
         $use[(int)$r['template_id']] = (int)$r['n'];
     }
-    App::view('templates', ['tpls' => $all, 'use' => $use]);
+    App::view('templates', ['tpls' => $all, 'use' => $use, 'pendingAccess' => TemplateAccess::pending(), 'grants' => TemplateAccess::grants()]);
+});
+route('POST', '/templates/access/(\d+)/(approve|reject|revoke)', function (string $id, string $action) {
+    App::checkCsrf();
+    $u = App::require('admin');
+    if ($action === 'approve') {
+        $days = (int)post('days');
+        TemplateAccess::approve((int)$id, $u['username'], $days > 0 ? min($days, 3650) : null, post('note'));
+        App::flash('Toegang toegekend.');
+    } elseif ($action === 'reject') {
+        TemplateAccess::reject((int)$id, $u['username'], post('note'));
+        App::flash('Verzoek afgewezen.');
+    } else {
+        TemplateAccess::revoke((int)$id, $u['username']);
+        App::flash('Toegang ingetrokken.');
+    }
+    $back = post('back');
+    redirect(preg_match('#^/templates(/\d+)?$#', $back) ? $back . '#toegang' : '/templates#toegang');
 });
 route('GET', '/templates/new', function () {
     App::require('admin');
@@ -1269,7 +1351,8 @@ route('GET', '/templates/new', function () {
 });
 route('GET', '/templates/(\d+)', function (string $id) {
     App::require('admin');
-    App::view('template_edit', ['t' => Templates::get((int)$id) ?? throw new HttpError(404, 'Template niet gevonden')]);
+    App::view('template_edit', ['t' => Templates::get((int)$id) ?? throw new HttpError(404, 'Template niet gevonden'),
+        'grants' => TemplateAccess::grants((int)$id)]);
 });
 route('POST', '/templates', function () {
     App::checkCsrf();
@@ -1410,8 +1493,295 @@ route('GET', '/api/v1/requests/(\d+)', function (string $id) {
     App::json(apiRequest($r));
 });
 
+// ====================================================================== onderhoud (update / herstel)
+/** Onderhoudspagina; werkt zonder database en zonder login (die zijn tijdens herstel niet beschikbaar). */
+function maintenance_page(?array $m): never
+{
+    http_response_code(503);
+    header('Retry-After: 10');
+    header("Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:");
+    $job = preg_match('/^[0-9a-f]{16}$/', (string)($_GET['job'] ?? $m['job'] ?? '')) ? (string)($_GET['job'] ?? $m['job']) : '';
+    $kind = $m['kind'] ?? ($job ? 'restore' : 'ops');
+    $next = $kind === 'restore' ? '/backup' : '/updates';
+    $title = $m['title'] ?? ($kind === 'restore' ? 'Backup terugzetten' : 'Onderhoud');
+    echo '<!doctype html><html lang="nl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+        . '<title>' . e($title) . ' · ' . Brand::NAME . '</title><script src="/assets/theme.js"></script><link rel="stylesheet" href="/assets/style.css"></head>'
+        . '<body class="auth"><div class="login-wrap"><div class="login-col"><div class="brand-big">' . Brand::logo(true) . '</div>'
+        . '<div class="card" id="maint" data-job="' . e($job) . '" data-next="' . $next . '"><h2 id="m-title">' . e($title) . '</h2>'
+        . '<div class="progress"><div class="bar" id="m-bar" style="width:5%"></div></div>'
+        . '<p id="m-step" class="small">Bezig…</p><p class="small mute">Het portal is zo weer bereikbaar; deze pagina ververst vanzelf. '
+        . 'Na een volledig herstel of een update moet je mogelijk opnieuw inloggen.</p>'
+        . '<div id="m-error" class="flash err" hidden></div><div class="actions"><a class="btn" id="m-next" href="' . $next . '" hidden>Verder →</a></div>'
+        . '<noscript><meta http-equiv="refresh" content="10"></noscript></div></div></div><script src="/assets/app.js"></script></body></html>';
+    exit;
+}
+function maintenance_status(): never
+{
+    $m = Ops::maintenance();
+    $out = ['active' => $m !== null, 'kind' => $m['kind'] ?? null, 'title' => $m['title'] ?? null];
+    $job = (string)($_GET['job'] ?? ($m['job'] ?? ''));
+    try {
+        if (preg_match('/^[0-9a-f]{16}$/', $job)) {
+            $j = App::agent()->call('jobs/' . $job, null, 5);
+            $out += ['steps' => $j['steps'], 'current' => $j['current'], 'done' => $j['done'], 'error' => $j['error'] ?? '', 'percent' => $j['percent']];
+            $out['active'] = $out['active'] || !$j['done'];
+        } else {
+            $st = App::agent()->call('ops/status', null, 5)['status'] ?? [];
+            $out += ['step' => $st['step'] ?? '', 'state' => $st['state'] ?? '', 'msg' => $st['msg'] ?? '', 'op' => $st['op'] ?? ''];
+        }
+    } catch (\Throwable $e) {
+        $out['agent'] = 'onbereikbaar';
+    }
+    header('Cache-Control: no-store');
+    App::json($out);
+}
+
+// ====================================================================== updates
+route('GET', '/updates', function () {
+    App::require('admin');
+    App::view('updates', ['ops' => Ops::status(true, (string)($_GET['log'] ?? ''))]);
+});
+route('GET', '/ops/status', function () {
+    App::require('admin');
+    $st = Ops::status(true);
+    App::json(['installed' => $st['installed'] ?? false, 'pending' => $st['pending'] ?? false, 'status' => $st['status'] ?? [],
+        'maintenance' => Ops::maintenance() !== null, 'log' => $st['log'] ?? '']);
+});
+route('POST', '/updates/check', function () {
+    App::checkCsrf();
+    App::require('admin');
+    Ops::request('check');
+    App::flash('Er wordt gezocht naar een nieuwe versie; dit duurt een paar seconden.');
+    redirect('/updates');
+});
+route('POST', '/updates/run', function () {
+    App::checkCsrf();
+    $u = App::require('admin');
+    Ops::confirm($u);
+    $tag = post('tag');
+    $v = Ops::status(true)['version'] ?? [];
+    if ($tag === '' || $tag !== ($v['latest'] ?? '') || empty($v['available'])) {
+        throw new HttpError(409, 'Deze versie is niet (meer) beschikbaar; ververs de pagina.');
+    }
+    Ops::request('update', ['tag' => $tag]);
+    redirect('/updates?started=1');
+});
+route('POST', '/updates/settings', function () {
+    App::checkCsrf();
+    App::require('admin');
+    $t = post('update_time');
+    if (!preg_match('/^([01]\d|2[0-3]):[0-5]\d$/', $t)) {
+        throw new HttpError(400, 'Tijd moet UU:MM zijn, bijv. 03:30.');
+    }
+    App::saveSettings(['update_auto' => isset($_POST['update_auto']) ? '1' : '0', 'update_time' => $t]);
+    App::audit('update_settings', (isset($_POST['update_auto']) ? 'automatisch om ' : 'handmatig; tijd ') . $t);
+    try {
+        Ops::syncConfig();
+        App::flash('Opgeslagen.');
+    } catch (\Throwable $e) {
+        App::flash('Opgeslagen in het portal, maar niet doorgegeven aan de server: ' . $e->getMessage(), 'warn');
+    }
+    redirect('/updates');
+});
+
+// ====================================================================== backup
+function backup_list(): array
+{
+    try {
+        return App::agent()->call('backup/list', null, 20)['items'] ?? [];
+    } catch (\Throwable $e) {
+        App::flash('Backups ophalen mislukt: ' . $e->getMessage(), 'err');
+        return [];
+    }
+}
+route('GET', '/backup', function () {
+    App::require('admin');
+    try {
+        $key = App::agent()->call('backup/key', null, 10);
+    } catch (\Throwable $e) {
+        $key = ['fp' => '', 'pending_fp' => '', 'error' => $e->getMessage()];
+    }
+    App::view('backup', ['ops' => Ops::status(true, (string)($_GET['log'] ?? '')), 'key' => $key, 'items' => backup_list(), 'target' => Ops::target()]);
+});
+route('POST', '/backup/key/new', function () {
+    App::checkCsrf();
+    $u = App::require('admin');
+    Ops::confirm($u);
+    $r = App::agent()->call('backup/newkey', []);
+    App::audit('backup_key_new', 'nieuwe herstelcode gemaakt (nog niet bevestigd) ' . $r['fp']);
+    header('Cache-Control: no-store');
+    App::view('backup_key', ['recovery' => $r['code'], 'fp' => $r['fp']]);
+});
+route('POST', '/backup/key/confirm', function () {
+    App::checkCsrf();
+    App::require('admin');
+    try {
+        $r = App::agent()->call('backup/confirm', ['code' => post('code')]);
+    } catch (HttpError $e) {
+        App::flash($e->getMessage(), 'err');
+        App::view('backup_key', ['recovery' => null, 'fp' => '']);
+    }
+    App::saveSettings(['backup_fp' => $r['fp']]);
+    App::audit('backup_key_active', $r['fp']);
+    App::flash('De herstelsleutel is actief (' . $r['fp'] . '). Nieuwe backups zijn alleen met deze code terug te zetten; '
+        . 'oude backups nog met de vorige code. Maak nu een eerste backup.');
+    redirect('/backup');
+});
+route('POST', '/backup/key/discard', function () {
+    App::checkCsrf();
+    App::require('admin');
+    App::agent()->call('backup/discard', []);
+    redirect('/backup');
+});
+route('POST', '/backup/now', function () {
+    App::checkCsrf();
+    App::require('admin');
+    Ops::request('backup', ['type' => post('type') === 'db' ? 'db' : 'full', 'label' => 'handmatig']);
+    App::flash('Backup wordt gemaakt; de lijst ververst vanzelf als hij klaar is.');
+    redirect('/backup');
+});
+route('POST', '/backup/schedule', function () {
+    App::checkCsrf();
+    App::require('admin');
+    $t = post('backup_time');
+    if (!preg_match('/^([01]\d|2[0-3]):[0-5]\d$/', $t)) {
+        throw new HttpError(400, 'Tijd moet UU:MM zijn, bijv. 02:15.');
+    }
+    $keep = max(1, min(365, (int)post('backup_keep')));
+    $keepL = max(1, min(100, (int)post('backup_keep_local')));
+    App::saveSettings(['backup_auto' => isset($_POST['backup_auto']) ? '1' : '0', 'backup_time' => $t,
+        'backup_freq' => post('backup_freq') === 'weekly' ? 'weekly' : 'daily', 'backup_weekday' => (string)max(1, min(7, (int)post('backup_weekday'))),
+        'backup_type' => post('backup_type') === 'db' ? 'db' : 'full', 'backup_keep' => (string)$keep, 'backup_keep_local' => (string)$keepL]);
+    App::audit('backup_schedule', json_encode(array_intersect_key($_POST, array_flip(['backup_auto', 'backup_time', 'backup_freq', 'backup_weekday', 'backup_type', 'backup_keep', 'backup_keep_local']))));
+    Ops::syncConfig();
+    App::flash('Planning opgeslagen.');
+    redirect('/backup#planning');
+});
+route('POST', '/backup/target', function () {
+    App::checkCsrf();
+    App::require('admin');
+    $old = Ops::target();
+    $type = post('type');
+    if (!isset(Ops::TARGETS[$type])) {
+        throw new HttpError(400, 'Kies een doellocatie.');
+    }
+    $t = ['type' => $type, 'path' => post('path'), 'host' => post('host'), 'share' => post('share'), 'port' => (int)post('port'),
+        'user' => post('user'), 'domain' => post('domain'), 'remote_dir' => trim(post('remote_dir'), '/'), 'pass' => $old['pass']];
+    $pw = (string)($_POST['pass'] ?? '');
+    if ($pw !== '') {
+        $t['pass'] = App::seal($pw);
+    }
+    $prev = App::setting('backup_target');
+    App::saveSettings(['backup_target' => json_encode($t)]);
+    try {
+        Ops::syncConfig();
+    } catch (HttpError $e) {
+        App::saveSettings(['backup_target' => $prev]);
+        App::flash('Niet opgeslagen: ' . $e->getMessage(), 'err');
+        redirect('/backup#locatie');
+    }
+    $log = $t;
+    unset($log['pass']);
+    App::audit('backup_target', json_encode($log));
+    if (post('go') === 'test' && $type !== 'none') {
+        Ops::request('test-target');
+        App::flash('Opgeslagen. De doellocatie wordt getest…');
+    } else {
+        App::flash('Doellocatie opgeslagen.');
+    }
+    redirect('/backup#locatie');
+});
+route('POST', '/backup/sshkey', function () {
+    App::checkCsrf();
+    App::require('admin');
+    App::agent()->call('ops/sshkey', ['renew' => post('renew') === '1']);
+    redirect('/backup#locatie');
+});
+route('POST', '/backup/remote', function () {
+    App::checkCsrf();
+    App::require('admin');
+    Ops::request('list-remote');
+    redirect('/backup#remote');
+});
+route('POST', '/backup/fetch', function () {
+    App::checkCsrf();
+    App::require('admin');
+    Ops::request('fetch', ['name' => post('name')]);
+    App::flash('Backup wordt opgehaald naar de server…');
+    redirect('/backup#remote');
+});
+route('POST', '/backup/upload', function () {
+    App::checkCsrf();
+    App::require('admin');
+    $f = $_FILES['file'] ?? null;
+    if (!$f || $f['error'] !== UPLOAD_ERR_OK || !is_uploaded_file($f['tmp_name'])) {
+        throw new HttpError(400, 'Kies een backupbestand (.rzbak). Te groot? Zet het bestand dan met de hand in de backupmap.');
+    }
+    $r = App::agent()->upload('backup/upload?name=' . rawurlencode(basename((string)$f['name'])), $f['tmp_name']);
+    App::audit('backup_uploaded', $r['name']);
+    App::flash('Backup geüpload als ' . $r['name'] . '.');
+    redirect('/backup');
+});
+route('GET', '/backup/download/([A-Za-z0-9._-]+\.rzbak)', function (string $name) {
+    App::require('admin');
+    $it = current(array_filter(backup_list(), fn($i) => $i['name'] === $name)) ?: throw new HttpError(404, 'Backup niet gevonden');
+    App::audit('backup_downloaded', $name);
+    header('Content-Type: application/octet-stream');
+    header('Content-Disposition: attachment; filename="' . $name . '"');
+    header('Content-Length: ' . (int)$it['size']);
+    App::agent()->passthru('backup/download?name=' . rawurlencode($name));
+    exit;
+});
+route('POST', '/backup/delete', function () {
+    App::checkCsrf();
+    App::require('admin');
+    App::agent()->call('backup/delete', ['name' => post('name')]);
+    App::audit('backup_deleted', post('name'));
+    App::flash('Backup verwijderd.');
+    redirect('/backup');
+});
+route('GET', '/backup/restore/([A-Za-z0-9._-]+\.rzbak)', function (string $name) {
+    App::require('admin');
+    $it = current(array_filter(backup_list(), fn($i) => $i['name'] === $name)) ?: throw new HttpError(404, 'Backup niet gevonden');
+    $since = (int)($it['header']['created'] ?? 0);
+    $st = App::$db->prepare("SELECT COUNT(*) FROM requests WHERE status = 'issued' AND decided_at > ?");
+    $st->execute([$since]);
+    $newCerts = (int)$st->fetchColumn();
+    $st = App::$db->prepare("SELECT COUNT(*) FROM audit WHERE action LIKE '%revoke%' AND ts > ?");
+    $st->execute([$since]);
+    App::view('backup_restore', ['it' => $it, 'newCerts' => $newCerts, 'newRevokes' => (int)$st->fetchColumn()]);
+});
+route('POST', '/backup/restore/([A-Za-z0-9._-]+\.rzbak)', function (string $name) {
+    App::checkCsrf();
+    $u = App::require('admin');
+    Ops::confirm($u);
+    $type = post('type') === 'full' ? 'full' : 'db';
+    $code = (string)($_POST['code'] ?? '');
+    App::agent()->call('backup/check', ['name' => $name, 'code' => $code], 20);
+    App::audit('backup_restore', "$name ($type)" . (isset($_POST['keep']) ? ' met behoud van recente intrekkingen' : ''));
+    $r = App::agent()->call('backup/restore', ['name' => $name, 'code' => $code, 'type' => $type, 'keep' => isset($_POST['keep'])], 20);
+    redirect('/maintenance?job=' . $r['job']);
+});
+
 // ====================================================================== dispatch
 try {
+    // Tijdens een update of herstel: geen database gebruiken, alleen de onderhoudspagina
+    if ($path === '/maintenance/status') {
+        maintenance_status();
+    }
+    $maint = Ops::maintenance();
+    if ($path === '/maintenance' || ($maint !== null && $path !== '/healthz')) {
+        if ($path === '/maintenance' && $maint === null && !isset($_GET['job'])) {
+            redirect('/');
+        }
+        if ($isApi) {
+            http_response_code(503);
+            header('Retry-After: 30');
+            echo json_encode(['error' => 'Onderhoud bezig (' . ($maint['title'] ?? 'update') . '); probeer het zo opnieuw.']);
+            exit;
+        }
+        maintenance_page($maint);
+    }
     App::boot();
     Pki::renewPortalCertIfDue();
     try {
@@ -1430,7 +1800,7 @@ try {
     if (empty($_SERVER['HTTPS']) && !preg_match('#^/(ca|crl)/|^/healthz$#', $path) && getenv('RZPKI_FORCE_HTTPS') !== '0') {
         redirect('https://' . preg_replace('/:\d+$/', '', $_SERVER['HTTP_HOST'] ?? App::setting('fqdn')) . ($_SERVER['REQUEST_URI'] ?? '/'));
     }
-    if (!$isApi && App::userCount() === 0 && $path !== '/setup' && !preg_match('#^/(ca|crl)/#', $path)) {
+    if (!$isApi && App::userCount() === 0 && $path !== '/setup' && $path !== '/healthz' && !preg_match('#^/(ca|crl)/#', $path)) {
         redirect('/setup');
     }
     foreach ($routes as [$m, $re, $h]) {

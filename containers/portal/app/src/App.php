@@ -17,6 +17,12 @@ final class App
         'acme_days' => '90', 'web_days' => '397', 'client_days' => '397', 'code_days' => '1095',
         'allow_self_approve' => '1',
         'mfa_admins' => '1', 'mfa_all' => '0',
+        'smtp_host' => '', 'smtp_port' => '587', 'smtp_security' => 'starttls', 'smtp_user' => '', 'smtp_pass' => '',
+        'smtp_from' => '', 'smtp_from_name' => '', 'smtp_verify' => '1',
+        'notify_access' => '1', 'notify_requests' => '1', 'notify_decisions' => '1', 'notify_system' => '1',
+        'update_auto' => '0', 'update_time' => '03:30', 'update_mailed' => '', 'ops_mailed' => '',
+        'backup_auto' => '0', 'backup_time' => '02:15', 'backup_type' => 'full', 'backup_freq' => 'daily', 'backup_weekday' => '7',
+        'backup_keep' => '7', 'backup_keep_local' => '3', 'backup_target' => '{}', 'backup_fp' => '',
         // status (niet via instellingen-formulier)
         'root_installed' => '0', 'root_pem' => '', 'ica_installed' => '0', 'ica_pem' => '',
     ];
@@ -64,6 +70,9 @@ final class App
                 created_at INT, used_at INT)",
             "CREATE TABLE IF NOT EXISTS templates (id $ai, slug VARCHAR(16) NOT NULL UNIQUE, name VARCHAR(64) NOT NULL, cfg $text,
                 active TINYINT DEFAULT 1, sort INT DEFAULT 0, created_at INT, updated_at INT)",
+            "CREATE TABLE IF NOT EXISTS template_access (id $ai, template_id INT NOT NULL, username VARCHAR(32) NOT NULL,
+                status VARCHAR(12) NOT NULL, reason $text, decided_by VARCHAR(32), decided_at INT, decision_note $text,
+                expires_at INT, created_at INT)",
         ];
         foreach ($stmts as $s) {
             self::$db->exec($s);
@@ -138,6 +147,47 @@ final class App
             $st->execute([$k, (string)$v]);
         }
         self::$settingsCache = null;
+    }
+
+    // ------------------------------------------------------------ lokale geheimen
+    /** Sleutel voor geheimen in de database (bijv. het SMTP-wachtwoord); staat alleen op het portal-volume. */
+    private static function localKey(): string
+    {
+        $f = self::$data . '/secret.key';
+        if (!is_file($f)) {
+            $tmp = $f . '.' . bin2hex(random_bytes(4));
+            file_put_contents($tmp, random_bytes(SODIUM_CRYPTO_SECRETBOX_KEYBYTES));
+            chmod($tmp, 0600);
+            if (!@link($tmp, $f)) {
+                // bestond al (andere request was sneller)
+            }
+            unlink($tmp);
+        }
+        $k = (string)file_get_contents($f);
+        if (strlen($k) !== SODIUM_CRYPTO_SECRETBOX_KEYBYTES) {
+            throw new \RuntimeException('secret.key is beschadigd');
+        }
+        return $k;
+    }
+
+    public static function seal(string $plain): string
+    {
+        if ($plain === '') {
+            return '';
+        }
+        $n = random_bytes(SODIUM_CRYPTO_SECRETBOX_NONCEBYTES);
+        return 'sb1:' . base64_encode($n . sodium_crypto_secretbox($plain, $n, self::localKey()));
+    }
+
+    public static function unseal(string $blob): string
+    {
+        if (!str_starts_with($blob, 'sb1:')) {
+            return $blob;
+        }
+        $raw = base64_decode(substr($blob, 4));
+        $p = sodium_crypto_secretbox_open(substr($raw, SODIUM_CRYPTO_SECRETBOX_NONCEBYTES),
+            substr($raw, 0, SODIUM_CRYPTO_SECRETBOX_NONCEBYTES), self::localKey());
+        return $p === false ? '' : $p;
     }
 
     // ------------------------------------------------------------ sessie & auth

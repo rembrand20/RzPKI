@@ -6,8 +6,11 @@
 #  portal-container. De root CA en intermediate CA installeer je daarna vanuit
 #  het portal (https://<ip>/).
 #
-#  Gebruik:  sudo ./install.sh            (eerste installatie)
-#            sudo ./install.sh --update   (code bijwerken, data blijft staan)
+#  Gebruik:  sudo ./install.sh                      (eerste installatie)
+#            sudo ./install.sh --update             (code bijwerken, data blijft staan;
+#                                                    of in het portal: Beheer → Updates)
+#            sudo ./install.sh --restore <.rzbak>   (nieuwe server, daarna een volledige
+#                                                    backup terugzetten met je herstelcode)
 # =============================================================================
 set -euo pipefail
 [[ $EUID -eq 0 ]] || { echo "Draai als root (sudo)"; exit 1; }
@@ -16,7 +19,16 @@ REPO="$(cd "$(dirname "$0")" && pwd)"
 SVC_USER=rzpki
 STEPCA_IMAGE="docker.io/smallstep/step-ca:0.28.4"
 MARIADB_IMAGE="docker.io/library/mariadb:11.4"
-UPDATE=0; [[ "${1:-}" == "--update" ]] && UPDATE=1
+UPDATE=0; RESTORE=""
+case "${1:-}" in
+  --update) UPDATE=1 ;;
+  --restore)
+    RESTORE=$(readlink -f "${2:-}" 2>/dev/null || true)
+    [[ -f $RESTORE ]] || { echo "Gebruik: sudo ./install.sh --restore <backup.rzbak>"; exit 1; }
+    head -c 6 "$RESTORE" | grep -q '^RZBAK' || { echo "$RESTORE is geen Rz//PKI-backup (.rzbak)"; exit 1; } ;;
+  "") ;;
+  *) echo "Onbekende optie $1 (gebruik --update of --restore <bestand>)"; exit 1 ;;
+esac
 
 say() { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
 as_user() { (cd /tmp && runuser -u "$SVC_USER" -- env XDG_RUNTIME_DIR="/run/user/$UID_SVC" \
@@ -27,7 +39,7 @@ randpw() { openssl rand -base64 36 | tr -dc 'A-Za-z0-9' | head -c 32; }
 say "Systeem: $PRETTY_NAME"
 
 say "Pakketten installeren"
-dnf -y install podman golang openssl jq firewalld policycoreutils-python-utils >/dev/null
+dnf -y install podman golang git openssl jq curl firewalld policycoreutils-python-utils cifs-utils nfs-utils openssh-clients >/dev/null
 
 say "Servicegebruiker '$SVC_USER' (rootless Podman)"
 id "$SVC_USER" &>/dev/null || useradd -m -s /bin/bash "$SVC_USER"
@@ -57,7 +69,7 @@ firewall-cmd -q --reload
 CFG="$HOME_SVC/.config/rzpki"
 install -d -o "$SVC_USER" -g "$SVC_USER" -m 700 "$CFG" "$HOME_SVC/.config/containers/systemd" \
   "$HOME_SVC/.config/systemd/user" "$HOME_SVC/.local/bin" "$HOME_SVC/.local/share/rzpki" \
-  "$HOME_SVC/.local/share/rzpki/state"
+  "$HOME_SVC/.local/share/rzpki/state" "$HOME_SVC/.local/share/rzpki/backups" "$HOME_SVC/.local/share/rzpki/ops"
 install -d -o "$SVC_USER" -g "$SVC_USER" -m 755 "$HOME_SVC/.local/share/rzpki/run" \
   "$HOME_SVC/.local/share/rzpki/downloads" "$CFG/db-init"
 # install -d maakt tussenliggende mappen als root aan; rootless Podman weigert die.
@@ -105,16 +117,34 @@ EOF
 fi
 
 say "Agent en rzpki CLI bouwen (Go)"
-export GOTOOLCHAIN=local GOFLAGS=-mod=mod CGO_ENABLED=0
-( cd "$REPO/agent" && go build -trimpath -ldflags "-s -w" -o /tmp/rzpki-agent . )
-install -o "$SVC_USER" -g "$SVC_USER" -m 755 /tmp/rzpki-agent "$HOME_SVC/.local/bin/rzpki-agent"
 VERSION=$(git -C "$REPO" describe --tags --always 2>/dev/null || echo dev)
+GOMINOR=$(go version 2>/dev/null | grep -Eo 'go1\.[0-9]+' | head -1 | cut -d. -f2 || true)
+GOWORK=/tmp/rzpki-go; rm -rf "$GOWORK"; mkdir -p "$GOWORK/out"; cp -r "$REPO/agent" "$REPO/cli" "$GOWORK/"
+if [[ -n $GOMINOR && $GOMINOR -ge 24 ]]; then
+  gobuild() { # map uitvoer GOOS GOARCH
+    ( cd "$GOWORK/$1" && GOTOOLCHAIN=local GOFLAGS=-mod=mod CGO_ENABLED=0 GOOS=$3 GOARCH=$4 \
+        go build -trimpath -ldflags "-s -w -X main.version=$VERSION" -o "$GOWORK/out/$2" . )
+  }
+else
+  # Go op de host is ouder dan 1.24 (nodig voor ML-KEM): bouwen in een Go-container
+  echo "Go op deze server is te oud (go1.${GOMINOR:-?}); bouwen in een container"
+  chown -R "$SVC_USER:$SVC_USER" "$GOWORK"
+  as_user podman pull -q docker.io/library/golang:1.24 >/dev/null
+  gobuild() {
+    as_user podman run --rm -v "$GOWORK:/w:Z" -w "/w/$1" -e GOTOOLCHAIN=local -e GOFLAGS=-mod=mod -e CGO_ENABLED=0 \
+      -e GOOS="$3" -e GOARCH="$4" docker.io/library/golang:1.24 \
+      go build -trimpath -ldflags "-s -w -X main.version=$VERSION" -o "/w/out/$2" .
+  }
+fi
+gobuild agent rzpki-agent linux "$(go env GOARCH 2>/dev/null || echo amd64)"
+install -o "$SVC_USER" -g "$SVC_USER" -m 755 "$GOWORK/out/rzpki-agent" "$HOME_SVC/.local/bin/rzpki-agent"
 DL="$HOME_SVC/.local/share/rzpki/downloads"
 for t in linux/amd64 linux/arm64 windows/amd64; do
   os=${t%/*}; arch=${t#*/}; ext=""; [[ $os == windows ]] && ext=".exe"
-  ( cd "$REPO/cli" && GOOS=$os GOARCH=$arch go build -trimpath -ldflags "-s -w -X main.version=$VERSION" \
-      -o "$DL/rzpki-$os-$arch$ext" . )
+  gobuild cli "rzpki-$os-$arch$ext" "$os" "$arch"
+  install -m 644 "$GOWORK/out/rzpki-$os-$arch$ext" "$DL/"
 done
+rm -rf "$GOWORK"
 chown -R "$SVC_USER:$SVC_USER" "$DL"; chmod 644 "$DL"/*
 
 if [[ $UPDATE -eq 1 ]]; then
@@ -145,6 +175,34 @@ done; echo
 as_user systemctl --user restart rzpki-portal.service
 if [[ $UPDATE -eq 1 ]] && as_user podman container exists rzpki-ca; then
   as_user systemctl --user restart rzpki-ca.service || true
+fi
+
+say "Update- en backuphelper (rzpki-ops)"
+install -m 700 "$REPO/deploy/rzpki-ops" /usr/local/sbin/rzpki-ops
+install -d -m 755 /etc/rzpki
+printf 'REPO=%q\nSVC_USER=%q\n' "$REPO" "$SVC_USER" > /etc/rzpki/ops.conf; chmod 644 /etc/rzpki/ops.conf
+install -m 644 "$REPO"/deploy/rzpki-ops.service "$REPO"/deploy/rzpki-ops-tick.service "$REPO"/deploy/rzpki-ops-tick.timer /etc/systemd/system/
+sed "s#@REQ@#$HOME_SVC/.local/share/rzpki/ops/request.json#" "$REPO/deploy/rzpki-ops.path" > /etc/systemd/system/rzpki-ops.path
+systemctl daemon-reload
+systemctl enable -q --now rzpki-ops.path rzpki-ops-tick.timer
+git config --system --get-all safe.directory 2>/dev/null | grep -qx "$REPO" || git config --system --add safe.directory "$REPO"
+[[ $UPDATE -eq 1 ]] || /usr/local/sbin/rzpki-ops check >/dev/null 2>&1 || true
+
+if [[ -n $RESTORE ]]; then
+  say "Backup terugzetten: $(basename "$RESTORE")"
+  echo -n "Wachten op het portal"
+  for i in $(seq 1 60); do curl -sk -o /dev/null --max-time 3 https://127.0.0.1/healthz && break; echo -n "."; sleep 2; done; echo
+  B="$HOME_SVC/.local/share/rzpki/backups/$(basename "$RESTORE")"
+  [[ $RESTORE -ef $B ]] || install -o "$SVC_USER" -g "$SVC_USER" -m 600 "$RESTORE" "$B"
+  as_user "$HOME_SVC/.local/bin/rzpki-agent" backup info "$B" | jq -r '"Backup van \(.created | todate) · \(.type) · versie \(.version) · server \(.host)"' || true
+  for try in 1 2 3; do
+    read -r -s -p "Herstelcode (RZB1-…): " CODE; echo
+    if as_user env RZPKI_BACKUP_CODE="$CODE" "$HOME_SVC/.local/bin/rzpki-agent" backup restore --type full --safety=false --in "$B"; then
+      unset CODE; as_user systemctl --user restart rzpki-agent.service; echo "Backup teruggezet."; break
+    fi
+    unset CODE
+    [[ $try -eq 3 ]] && { echo "Terugzetten mislukt. Probeer opnieuw: sudo $REPO/install.sh --restore $RESTORE"; exit 1; }
+  done
 fi
 
 IP=$(hostname -I | awk '{print $1}')

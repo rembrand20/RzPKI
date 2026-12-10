@@ -1,7 +1,7 @@
 <?php namespace RzPKI; $title = 'Certificaat aanvragen'; ?>
 <h1>Certificaat aanvragen</h1>
 <?php if (!$tpls): ?>
-  <div class="card"><p>Er zijn geen templates die jij mag gebruiken. Vraag een beheerder om toegang.</p></div>
+  <div class="card"><p>Er zijn nog geen templates die jij mag gebruiken.<?= $others ? ' Vraag hieronder toegang aan tot het template dat je nodig hebt.' : ' Vraag een beheerder om toegang.' ?></p></div>
 <?php else: $t = $sel; $gen = $t['key_source'] !== 'csr'; $csrOk = $t['key_source'] !== 'portal';
   $sanTypes = array_keys(array_filter(['DNS-namen' => $t['san']['dns'], 'IP-adressen' => $t['san']['ip'], 'e-mailadressen' => $t['san']['email']])); ?>
 <form method="get" action="/request" class="card"><h2>1. Template</h2>
@@ -70,4 +70,30 @@
   <label>Notitie <span class="hint">optioneel, voor de goedkeurder</span></label><input type="text" name="note" maxlength="500">
   <div class="actions"><button class="primary"><?= $t['approval'] === 'auto' ? 'Aanvragen en uitgeven' : 'Aanvraag indienen' ?></button></div>
 </form>
+<?php endif; ?>
+<?php if ($others): ?>
+<div class="card" id="toegang"><h2>Andere templates</h2>
+  <p class="small mute">Voor deze templates heb je (nog) geen rechten. Vraag toegang aan; een beheerder beslist.</p>
+  <div class="tplpick">
+  <?php foreach ($others as $x): $a = $acc[$x['id']] ?? null; ?>
+    <div class="tplc off">
+      <b><?= e($x['name']) ?></b><span class="small mute"><?= e($x['description']) ?></span>
+      <span class="small"><?= e(Templates::ekuText($x)) ?> · <?= (int)$x['days'] ?> dagen</span>
+      <?php if ($a && $a['status'] === 'pending'): ?>
+        <span class="small"><span class="pill p-warn">aangevraagd</span> <?= fmt_ts((int)$a['created_at']) ?></span>
+        <form method="post" action="/request/access/<?= (int)$a['id'] ?>/withdraw"><?= csrf_field() ?><button class="sm">Verzoek intrekken</button></form>
+      <?php else: ?>
+        <?php if ($a && $a['status'] === 'rejected'): ?><span class="small"><span class="pill p-err">afgewezen</span> door <?= e($a['decided_by']) ?><?= $a['decision_note'] ? ': ' . e($a['decision_note']) : '' ?></span><?php endif; ?>
+        <details><summary class="btn sm">Toegang aanvragen</summary>
+          <form method="post" action="/request/access/<?= (int)$x['id'] ?>"><?= csrf_field() ?>
+            <label>Waarvoor heb je het nodig?</label><input type="text" name="reason" maxlength="500" required minlength="3" placeholder="bijv. certificaat voor mijn NAS">
+            <div class="actions"><button class="primary sm">Aanvragen</button></div></form></details>
+      <?php endif; ?>
+    </div>
+  <?php endforeach; ?>
+  </div>
+</div>
+<?php endif; ?>
+<?php $mine = array_filter($acc, fn($a) => $a['status'] === 'approved' && $a['expires_at']); if ($mine): ?>
+<p class="small mute">Tijdelijke toegang: <?= e(implode(', ', array_map(fn($a) => Templates::get((int)$a['template_id'])['name'] . ' tot ' . fmt_ts((int)$a['expires_at'], false), $mine))) ?>.</p>
 <?php endif; ?>

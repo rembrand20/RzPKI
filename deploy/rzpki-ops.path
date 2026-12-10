@@ -1,0 +1,9 @@
+[Unit]
+Description=Rz//PKI: wachten op opdrachten van het portal
+
+[Path]
+PathExists=@REQ@
+Unit=rzpki-ops.service
+
+[Install]
+WantedBy=multi-user.target

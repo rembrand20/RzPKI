@@ -42,6 +42,75 @@
     poll();
   }
 
+  // Onderhoudspagina (update of herstel): volgen tot het portal weer klaar is
+  var maint = document.getElementById('maint');
+  if (maint) {
+    var mj = maint.getAttribute('data-job'), mnext = maint.getAttribute('data-next') || '/';
+    var m$ = function (x) { return document.getElementById(x); };
+    var seenActive = false, misses = 0;
+    var mpoll = function () {
+      fetch('/maintenance/status' + (mj ? '?job=' + mj : ''), { cache: 'no-store' })
+        .then(function (r) { return r.json(); })
+        .then(function (d) {
+          misses = 0;
+          if (d.title) { m$('m-title').textContent = d.title; }
+          if (d.steps) {
+            var cur = d.steps[Math.min(d.current, d.steps.length - 1)] || '';
+            m$('m-step').textContent = d.done ? (d.error ? 'Mislukt' : 'Klaar' + (d.steps.length > 5 ? ': ' + d.steps[d.steps.length - 1].replace(/^Klaar: /, '') : '')) : 'Stap ' + (d.current + 1) + ' van 5: ' + cur;
+            m$('m-bar').style.width = (d.done && !d.error ? 100 : Math.max(5, d.percent || 0)) + '%';
+            if (d.error) { m$('m-error').hidden = false; m$('m-error').textContent = d.error; m$('m-bar').className = 'bar err'; }
+          } else if (d.step || d.msg) {
+            m$('m-step').textContent = d.state === 'running' ? d.step : d.msg;
+          }
+          if (d.active) { seenActive = true; }
+          var finished = d.steps ? d.done : !d.active;
+          if (finished) {
+            m$('m-next').hidden = false;
+            if (!d.error && !(d.state === 'failed' || d.state === 'rolled_back')) { m$('m-bar').className = 'bar ok'; m$('m-bar').style.width = '100%'; setTimeout(function () { location.href = mnext; }, 2500); }
+            return;
+          }
+          setTimeout(mpoll, 2000);
+        })
+        .catch(function () { misses++; m$('m-step').textContent = 'Het portal herstart even…'; setTimeout(mpoll, 3000); });
+    };
+    mpoll();
+  }
+
+  // Live status van een update/backup-opdracht: herladen zodra hij klaar is
+  var live = document.getElementById('ops-live');
+  if (live && live.getAttribute('data-running') === '1') {
+    var lpoll = function () {
+      fetch('/ops/status', { credentials: 'same-origin', cache: 'no-store' })
+        .then(function (r) { if (!r.ok || r.redirected) { throw new Error('weg'); } return r.json(); })
+        .then(function (d) {
+          if (d.maintenance) { location.href = '/maintenance'; return; }
+          var st = d.status || {};
+          var el = document.getElementById('ops-step');
+          if (el) { el.textContent = st.state === 'running' ? st.step : (d.pending ? 'Wordt gestart…' : st.msg); }
+          var lg = document.getElementById('ops-log');
+          if (lg && d.log) { lg.textContent = d.log; lg.scrollTop = lg.scrollHeight; }
+          if (st.state !== 'running' && !d.pending) { location.href = location.pathname + '?log=' + encodeURIComponent(st.id || '') + '#ops-live'; return; }
+          setTimeout(lpoll, 2000);
+        })
+        .catch(function () { setTimeout(function () { location.href = '/maintenance'; }, 1500); });
+    };
+    setTimeout(lpoll, 1500);
+  }
+
+  // Backup-doellocatie: alleen de velden van het gekozen type tonen
+  var tsel = document.querySelector('[data-target-type]');
+  if (tsel) {
+    var tsync = function () {
+      document.querySelectorAll('[data-target-form] [data-for]').forEach(function (el) {
+        var on = el.getAttribute('data-for').split(' ').indexOf(tsel.value) >= 0;
+        el.hidden = !on;
+        el.querySelectorAll('input,select').forEach(function (i) { i.disabled = !on; });
+      });
+    };
+    tsel.addEventListener('change', tsync);
+    tsync();
+  }
+
   // Keuze die direct het formulier verstuurt (templatekeuze bij aanvragen)
   document.querySelectorAll('[data-autosubmit]').forEach(function (i) {
     i.addEventListener('change', function () { i.form.submit(); });

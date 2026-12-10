@@ -11,6 +11,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -95,6 +96,8 @@ func init() {
 				}
 				go func(c *exec.Cmd) { _ = c.Wait() }(devCA)
 			}
+		case "rzpki-portal.service", "rzpki-db.service":
+			// dev: het portal (php -S) en MariaDB draaien los
 		default:
 			return fmt.Errorf("dev: onbekende unit %s", unit)
 		}
@@ -125,6 +128,45 @@ func init() {
 	}
 
 	createCAVolume = func() {}
+
+	// backup/herstel: lokale MariaDB (als root) en mappen in plaats van Podman-volumes
+	devVol := func(name string) string {
+		switch name {
+		case "rzpki-ca":
+			return filepath.Join(devDir, "step")
+		case "rzpki-root":
+			return filepath.Join(devDir, "root/vault")
+		case "rzpki-portal":
+			return os.Getenv("RZPKI_DEV_PORTAL")
+		}
+		return ""
+	}
+	dbDump = func(db string, w io.Writer) error {
+		return runStream(nil, w, "mariadb-dump", "-uroot", "--single-transaction", "--routines", "--triggers", "--add-drop-database", "--databases", db)
+	}
+	dbDumpRows = func(db string, tables []string, w io.Writer) error {
+		return runStream(nil, w, "mariadb-dump", append([]string{"-uroot", "--single-transaction", "--no-create-info", "--insert-ignore",
+			"--skip-add-locks", "--skip-disable-keys", db}, tables...)...)
+	}
+	dbLoad = func(r io.Reader) error { return runStream(r, io.Discard, "mariadb", "-uroot") }
+	dbQuery = func(sql string) (string, error) {
+		var b strings.Builder
+		err := runStream(strings.NewReader(sql), &b, "mariadb", "-uroot", "-N", "-B")
+		return b.String(), err
+	}
+	volumeExists = func(name string) bool { d := devVol(name); return d != "" && dirExists(d) }
+	volumeExport = func(name string, w io.Writer) error {
+		return runStream(nil, w, "tar", "-C", devVol(name), "-cf", "-", ".")
+	}
+	volumeReplace = func(name string, r io.Reader) error {
+		d := devVol(name)
+		if d == "" {
+			return fmt.Errorf("dev: onbekend volume %s", name)
+		}
+		_ = os.RemoveAll(d)
+		_ = os.MkdirAll(d, 0o700)
+		return runStream(r, io.Discard, "tar", "-C", d, "-xf", "-")
+	}
 	containerLogs = func(name string, lines int) (string, error) {
 		b, _ := os.ReadFile(filepath.Join(devDir, "step-ca.log"))
 		if len(b) > 4000 {
@@ -134,6 +176,8 @@ func init() {
 	}
 	portalReloadCmd = func() error { return nil }
 }
+
+func dirExists(p string) bool { st, err := os.Stat(p); return err == nil && st.IsDir() }
 
 func runCmd(cmd *exec.Cmd, stdin string) (string, error) {
 	if stdin != "" {

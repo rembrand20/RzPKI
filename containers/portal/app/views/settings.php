@@ -38,5 +38,25 @@ $hints = ['fqdn' => 'Maak in AdGuard een DNS-rewrite naar deze server. Wordt de 
   <label class="check"><input type="checkbox" name="mfa_all" <?= $s['mfa_all'] === '1' ? 'checked' : '' ?>> Verplicht voor alle gebruikers</label>
   <p class="hint">Wie het verplicht is maar nog niet heeft ingesteld, gaat na het inloggen eerst naar zijn accountpagina om het in te stellen.</p>
 </div>
+<div class="card" id="mail"><h2>E-mail (SMTP)</h2>
+  <p class="mute">Voor meldingen per mail. Laat de server leeg om geen mail te sturen. Een mailserver met een certificaat van deze PKI wordt ook vertrouwd.</p>
+  <div class="row">
+    <div><label>SMTP-server</label><input type="text" name="smtp_host" value="<?= e($old['smtp_host'] ?? $s['smtp_host']) ?>" placeholder="smtp.example.nl"></div>
+    <div><label>Beveiliging</label><select name="smtp_security"><?php foreach (Mailer::SECURITY as $v => $l): ?><option value="<?= $v ?>" <?= ($old['smtp_security'] ?? $s['smtp_security']) === $v ? 'selected' : '' ?>><?= e($l) ?></option><?php endforeach; ?></select></div>
+    <div><label>Poort</label><input type="number" name="smtp_port" min="1" max="65535" value="<?= e($old['smtp_port'] ?? $s['smtp_port']) ?>"></div>
+    <div><label>Gebruikersnaam</label><input type="text" name="smtp_user" autocomplete="off" value="<?= e($old['smtp_user'] ?? $s['smtp_user']) ?>"><div class="hint">Leeg = zonder inloggen.</div></div>
+    <div><label>Wachtwoord</label><input type="password" name="smtp_pass" autocomplete="new-password" placeholder="<?= $s['smtp_pass'] !== '' ? '•••••••• (opgeslagen)' : '' ?>">
+      <div class="hint">Leeg laten = huidige houden. Wordt versleuteld opgeslagen.<?php if ($s['smtp_pass'] !== ''): ?> <label class="check inl"><input type="checkbox" name="smtp_pass_clear"> wissen</label><?php endif; ?></div></div>
+    <div><label>Afzender (e-mailadres)</label><input type="email" name="smtp_from" value="<?= e($old['smtp_from'] ?? $s['smtp_from']) ?>" placeholder="pki@example.nl"></div>
+    <div><label>Afzendernaam</label><input type="text" name="smtp_from_name" value="<?= e($old['smtp_from_name'] ?? $s['smtp_from_name']) ?>" placeholder="<?= e(Brand::NAME) ?>"></div>
+  </div>
+  <label class="check"><input type="checkbox" name="smtp_verify" <?= $s['smtp_verify'] === '1' ? 'checked' : '' ?>> Certificaat van de mailserver controleren (aanbevolen)</label>
+  <h3>Meldingen</h3>
+  <?php foreach (Mailer::NOTIFY as $k => $l): ?>
+  <label class="check"><input type="checkbox" name="<?= $k ?>" <?= $s[$k] === '1' ? 'checked' : '' ?>> <?= e($l) ?></label>
+  <?php endforeach; ?>
+  <p class="hint">Meldingen gaan naar het e-mailadres dat bij de gebruiker staat (Gebruikers of Mijn account).</p>
+  <div class="actions"><button name="go" value="mailtest">Opslaan en testmail sturen naar <?= e($user['email'] ?: 'mij') ?></button></div>
+</div>
 <div class="actions"><button class="primary">Opslaan</button> <button name="go" value="pki">Opslaan en naar PKI-installatie →</button></div>
 </form>

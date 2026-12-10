@@ -94,13 +94,21 @@ final class Requests
             $info['pem'], $keyFile, $requester, $source, 'pending', mb_substr($note, 0, 500), time()]);
         $id = (int)App::$db->lastInsertId();
         App::audit('request_created', "#$id {$t['slug']} {$info['cn']} via $source ($days dagen)", $requester);
+        $pending = true;
         if ($autoApprove || $t['approval'] === 'auto') {
             try {
                 self::approve($id, $requester . ' (auto)', true);
+                $pending = false;
             } catch (HttpError $e) {
                 // blijft pending met de foutmelding; een goedkeurder kan het opnieuw proberen
                 error_log("auto-goedkeuren #$id: " . $e->getMessage());
             }
+        }
+        if ($pending) {
+            Mailer::notify('notify_requests', Mailer::roleMails('approver'), "Aanvraag #$id wacht op goedkeuring: " . ($info['cn'] ?: $flat[0]),
+                "Er is een nieuwe certificaataanvraag die goedgekeurd moet worden.\n\nAanvraag: #$id\nTemplate: {$t['name']}\n"
+                . 'Naam: ' . ($info['cn'] ?: $flat[0]) . "\nSAN's: " . implode(', ', $flat) . "\nAanvrager: $requester\nGeldigheid: $days dagen\n"
+                . ($note !== '' ? "Opmerking: $note\n" : '') . "\nBekijken: " . Mailer::link('/pending'));
         }
         return $id;
     }
@@ -167,6 +175,11 @@ final class Requests
         App::$db->prepare('UPDATE requests SET status = ?, serial_hex = ?, cert_pem = ?, chain_pem = ?, decided_by = ?,
             decided_at = ?, error = NULL WHERE id = ?')->execute(['issued', $info['serial_hex'], $res['crt'], $chain, $by, time(), $id]);
         App::audit('request_approved', "#$id {$r['cn']} serial {$info['serial_hex']}", $byUser);
+        if (!$auto) {
+            Mailer::notify('notify_decisions', Mailer::userMail($r['requester']), "Certificaat uitgegeven: {$r['cn']}",
+                "Je aanvraag #$id voor {$r['cn']} is goedgekeurd door $byUser.\nGeldig tot: " . fmt_ts($info['not_after'], false)
+                . "\n\nDownloaden: " . Mailer::link("/requests/$id"));
+        }
         return self::get($id);
     }
 
@@ -180,6 +193,9 @@ final class Requests
             ->execute(['rejected', $by, time(), $reason ?: null, $id]);
         self::deleteKey($r);
         App::audit('request_rejected', "#$id {$r['cn']} $reason", $by);
+        Mailer::notify('notify_decisions', Mailer::userMail($r['requester']), "Aanvraag afgewezen: {$r['cn']}",
+            "Je aanvraag #$id voor {$r['cn']} is afgewezen door $by." . ($reason !== '' ? "\nReden: $reason" : '')
+            . "\n\nBekijken: " . Mailer::link("/requests/$id"));
     }
 
     /** Versleutelde privésleutel van de server wissen (na download, afwijzing of annulering). */

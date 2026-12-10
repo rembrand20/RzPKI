@@ -54,7 +54,9 @@ Daarna verder in de browser:
    4. zichzelf een echt TLS-certificaat geven
 5. Installeer het root-certificaat op je apparaten. De pagina **ACME & CLI** heeft de commando's daarvoor.
 
-Bijwerken: `cd /opt/rzpki && sudo git pull && sudo ./install.sh --update`. Je data blijft daarbij staan.
+Bijwerken gaat daarna via **Beheer → Updates** in het portal (zie [Updates](#updates)). Op de opdrachtregel kan het ook: `sudo rzpki-ops update`. Je data blijft daarbij staan.
+
+> **Eerste keer vanaf een versie zonder Updates-pagina:** doe één keer handmatig `cd /opt/rzpki && sudo git pull && sudo ./install.sh --update`. Dat installeert de helper `rzpki-ops` en de systemd-units; daarna werkt de knop in het portal.
 
 > **Bijwerken vanaf een versie zonder vault:** de root staat dan nog onversleuteld op het volume. Kies op **PKI** de knop **Root versleutelen**, download de nieuwe sleutel en upload hem ter controle. Privésleutels die het portal eerder onversleuteld opsloeg, worden bij de update gewist; download ze vóór het bijwerken als je ze nog nodig hebt.
 
@@ -178,6 +180,79 @@ RPM's worden met **OpenPGP** ondertekend, niet met X.509. In het portal onder **
 - een `.rpm` uploaden, die je ondertekend terugkrijgt
 - de publieke sleutel downloaden voor `rpm --import`
 
+### Toegang tot een template aanvragen
+
+Alleen beheerders maken en wijzigen templates. Mag je een template niet gebruiken, dan zie je het onder **Aanvragen → Andere templates** en kun je **toegang aanvragen** met een korte reden. Beheerders krijgen daarvan een mail en een teller bij **Templates**. Een beheerder keurt goed (voor altijd, of 7/30/90/365 dagen) of wijst af, met een opmerking; jij krijgt daarvan een mail. Verleende toegang kan de beheerder later intrekken.
+
+- Wie in het template bij **uitsluiten** staat, kan geen toegang aanvragen.
+- Een template kan op **niet aan te vragen** staan; dan zien gebruikers zonder recht het helemaal niet.
+- Toegang op verzoek geeft alleen recht om het template te kiezen. Of een aanvraag automatisch wordt uitgegeven of eerst goedgekeurd moet worden, blijft zoals het template zegt.
+
+## Mail (SMTP)
+
+Onder **Instellingen → Mail** vul je een SMTP-server in (STARTTLS, TLS of zonder; met of zonder login). Het wachtwoord staat versleuteld in de database. Met **Testmail sturen** controleer je de instellingen. Je kiest zelf welke meldingen er gaan:
+
+- toegangsverzoeken voor templates (naar beheerders) en de beslissing (naar de aanvrager);
+- certificaataanvragen die op goedkeuring wachten (naar goedkeurders) en goedkeuring of afwijzing (naar de aanvrager);
+- systeem: nieuwe versie beschikbaar, update gelukt of teruggedraaid, mislukte backup.
+
+## Updates
+
+**Beheer → Updates** laat de geïnstalleerde versie zien en de nieuwste **release**. Releases zijn git-tags `vX.Y.Z` in de repository; losse commits op `main` worden niet aangeboden. Elke 6 uur wordt gecontroleerd, of direct met **Nu controleren**. Je ziet de releasenotes en de lijst met wijzigingen.
+
+**Nu bijwerken** (met je wachtwoord en, als je die gebruikt, je 2FA-code) doet het volgende:
+
+1. Het portal toont een onderhoudspagina.
+2. Er wordt een vangnet gemaakt: een versleutelde backup van databases en config.
+3. De nieuwe versie wordt opgehaald (`git checkout <tag>`) en `install.sh --update` bouwt en herstart alles.
+4. Daarna wordt gecontroleerd of portal en CA werken.
+5. Lukt dat niet, dan gaat alles automatisch **terug naar de vorige versie, inclusief de database**. Certificaten die in de tussentijd zijn uitgegeven of ingetrokken, blijven in de CA behouden.
+
+Uitgegeven certificaten blijven al die tijd geldig; alleen ACME en de CRL zijn tijdens het herstarten even weg. Het log van elke update staat bij **Geschiedenis**.
+
+**Automatisch bijwerken** zet je aan op dezelfde pagina, met een tijdstip naar keuze (bijvoorbeeld 's nachts). Een release die eerder mislukte, probeert de planning niet elke nacht opnieuw; met de knop kan het wel.
+
+Achter de schermen: het portal en de agent hebben geen rootrechten. Een opdracht komt als bestand in `~rzpki/.local/share/rzpki/ops/` en wordt uitgevoerd door de root-helper `/usr/local/sbin/rzpki-ops` (systemd `rzpki-ops.path`, plus `rzpki-ops-tick.timer` voor planning). Die accepteert alleen vaste opdrachten met gecontroleerde argumenten. Status en logs staan in `/var/lib/rzpki-ops`.
+
+## Backup en herstel
+
+**Beheer → Backup.** Backups zijn één bestand (`.rzbak`) en altijd versleuteld.
+
+**Herstelsleutel.** De eerste keer maak je een **herstelcode** (`RZB1-XXXXX-…`). Die zie je één keer: schrijf hem op of zet hem in je wachtwoordmanager, en bevestig hem door hem in te typen. De server bewaart alleen het publieke deel, dus backups maken kan altijd, maar openen kan alleen met de code. De code staat nergens op de server. Versleuteling: ML-KEM-1024 + X25519 (post-quantum hybride, net als de root-vault) met AES-256-GCM. Een nieuwe code maken kan; oude backups blijven dan alleen met de oude code te openen.
+
+**Twee soorten backup:**
+
+| Soort | Inhoud | Gebruik |
+|---|---|---|
+| **Volledig** | beide databases, de volumes van CA, portal en root (de root alleen in zijn vault-versleuteling), config, wachtwoorden en Quadlets | nieuwe server, of na een grote fout |
+| **Databases** | gebruikers, aanvragen, templates, sleutelkluis, instellingen en de certificaten- en intrekkingenlijst van de CA | een vergissing in het portal terugdraaien |
+
+De root-vaultsleutel en de wachtwoorden van de sleutelkluis zitten **nooit** in een backup.
+
+**Maken:** met **Backup maken**, of automatisch via **Planning** (dagelijks of wekelijks, tijdstip naar keuze). Je stelt ook in hoeveel backups bewaard blijven, op de server en op de doellocatie. Op de opdrachtregel: `sudo /opt/rzpki/deploy/rzpki-backup.sh [full|db]`.
+
+**Doellocatie.** Elke backup komt eerst op de server (`~rzpki/.local/share/rzpki/backups`) en wordt dan gekopieerd naar:
+
+- een **map** op de server, bijvoorbeeld een NFS- of SMB-koppeling uit `/etc/fstab`;
+- een **SMB-share** (bijvoorbeeld TrueNAS), met gebruiker en wachtwoord;
+- een **NFS-export**;
+- **SFTP**, met een SSH-sleutel die het portal voor je maakt (de publieke sleutel zet je in `authorized_keys` op de NAS).
+
+Met **Opslaan en testen** wordt er een testbestand geschreven en weer verwijderd. Onder **Backups op de doellocatie** zie je wat daar staat, en kun je een backup terug **ophalen** naar de server.
+
+**Terugzetten in het portal.** Kies bij een backup **terugzetten**, kies wat je terugzet (alleen de databases, of alles bij een volledige backup), en vul de herstelcode en je wachtwoord in. Er wordt eerst een vangnet-backup van de huidige toestand gemaakt. Standaard blijven certificaten en intrekkingen van ná de backup in de CA behouden; zo wordt een ingetrokken certificaat niet ineens weer geldig. Tijdens het terugzetten toont het portal een onderhoudspagina. Een backup van elders zet je eerst op de server met **Backup uploaden**.
+
+**Nieuwe server (disaster recovery):**
+
+```bash
+sudo dnf -y install git
+sudo git clone https://github.com/rembrand20/RzPKI /opt/rzpki
+cd /opt/rzpki
+sudo ./install.sh --restore /pad/naar/rzpki-full-....rzbak
+```
+
+Het script installeert alles en vraagt om de herstelcode. Daarna draaien portal en CA weer met dezelfde certificaten, gebruikers en sleutels. Gebruik dezelfde FQDN en hetzelfde IP-adres (of pas de DNS aan). Daarna zet je in het portal de doellocatie en planning opnieuw aan als die anders moeten.
+
 ## Rollen
 
 | Rol | Kan |
@@ -200,7 +275,7 @@ Het vier-ogenprincipe (niet je eigen aanvraag goedkeuren) zet je aan of uit onde
 ## Onderhoud
 
 - **Root-CRL**: deze is standaard 180 dagen geldig. Het dashboard waarschuwt 30 dagen van tevoren. Vernieuwen gaat via **PKI → Root-CRL vernieuwen** met de passphrase (en de vault-sleutel als de root uit staat).
-- **Backup**: `sudo /opt/rzpki/deploy/rzpki-backup.sh /mnt/backup`. Dit maakt een backup van de volumes, een MariaDB-dump en de config. De root zit er alleen versleuteld in; bewaar de vault-sleutel apart van de backup. De intermediate-sleutel staat er wel onversleuteld in, dus versleutel de backup en bewaar hem buiten de VM, bijvoorbeeld op TrueNAS.
+- **Backup**: zie [Backup en herstel](#backup-en-herstel).
 - **Logs**: via **PKI → logs** in het portal, of op de host met `sudo -iu rzpki` en dan `podman logs rzpki-ca` of `journalctl --user -u rzpki-agent`.
 
 ## Ontwikkelen en testen
@@ -219,10 +294,14 @@ De agent heeft een ontwikkel-build zonder Podman en systemd: `go build -tags dev
 - API-tokens en de CLI
 - RPM-signing (`rpm -K` OK)
 - rollen en rechten
+- toegang tot templates aanvragen, goedkeuren (ook tijdelijk), afwijzen en intrekken, met mails via een test-SMTP-server
+- backups: herstelcode, versleuteling, planning, bewaartermijn, doellocatie (map), ophalen, uploaden; databases terugzetten met behoud van intrekkingen; volledig herstel via de CLI
+- updates via een test-repository: gelukte update, en een kapotte release die automatisch wordt teruggedraaid (inclusief database)
 
 **Nog niet getest op een echte Rocky-host:**
 - `install.sh`, de Quadlets en de agent in combinatie met echte Podman (o.a. de `tmpfs` van de root en de multi-stage image-build)
 - de Windows `certreq`-route van de CLI
+- `rzpki-ops` met echte systemd-units, en de doellocaties SMB, NFS en SFTP
 
 Meld problemen gerust.
 
@@ -230,10 +309,10 @@ Meld problemen gerust.
 
 ```
 install.sh                 installatie op de host
-agent/                     rzpki-agent (Go, alleen stdlib)
+agent/                     rzpki-agent (Go, alleen stdlib; ook backup en herstel)
 cli/                       rzpki CLI (Go, alleen stdlib)
 containers/root/           root CA-image (Rocky minimal + OpenSSL + rzpki-root + rzpki-vault)
 containers/root/vault/     rzpki-vault: ML-KEM-1024 + X25519 versleuteling van de root (Go)
 containers/portal/         portal-image (PHP 8.3 + Apache)
-deploy/                    Quadlets, agent-service, backup-script
+deploy/                    Quadlets, agent-service, rzpki-ops (updates/backups als root) en units
 ```

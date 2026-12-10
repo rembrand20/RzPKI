@@ -1,0 +1,8 @@
+[Unit]
+Description=Rz//PKI: opdracht van het portal uitvoeren (update, backup)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/rzpki-ops run
+TimeoutStartSec=2h

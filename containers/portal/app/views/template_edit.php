@@ -17,8 +17,13 @@ $chk = fn(bool $on) => $on ? ' checked' : ''; $ica = (int)$s['ica_days'] ?: 3650
   <div class="checks"><?php foreach (App::ROLES as $k => $l): ?><label><input type="checkbox" name="roles[]" value="<?= $k ?>"<?= $chk(in_array($k, $t['roles'], true)) ?>> <?= e($l) ?></label><?php endforeach; ?></div>
   <div class="row">
     <div><label>Ook toestaan <span class="hint">gebruikersnamen, ook als hun rol niet aangevinkt is</span></label><input type="text" name="allow_users" value="<?= e(implode(', ', $t['allow_users'])) ?>" placeholder="jan, piet"></div>
-    <div><label>Uitsluiten <span class="hint">gebruikersnamen, ook als hun rol wel aangevinkt is</span></label><input type="text" name="deny_users" value="<?= e(implode(', ', $t['deny_users'])) ?>"></div>
+    <div><label>Uitsluiten <span class="hint">gebruikersnamen, ook als hun rol wel aangevinkt is; zij kunnen ook geen toegang aanvragen</span></label><input type="text" name="deny_users" value="<?= e(implode(', ', $t['deny_users'])) ?>"></div>
   </div>
+  <label class="check"><input type="checkbox" name="requestable"<?= $chk($t['requestable']) ?>> <span>Wie geen recht heeft, ziet het template en kan toegang aanvragen (uit = verborgen)</span></label>
+  <?php if (!empty($grants)): ?>
+  <p class="small">Toegang op verzoek: <?php foreach ($grants as $i => $g): ?><?= $i ? ', ' : '' ?><b><?= e($g['username']) ?></b><?= $g['expires_at'] ? ' (tot ' . fmt_ts((int)$g['expires_at'], false) . ')' : '' ?><?php endforeach; ?>
+    · <a href="/templates#toegang">beheren</a></p>
+  <?php endif; ?>
   <label>Goedkeuring</label>
   <div class="radio"><label><input type="radio" name="approval" value="manual"<?= $chk($t['approval'] !== 'auto') ?>> Handmatig (goedkeurder)</label>
     <label><input type="radio" name="approval" value="auto"<?= $chk($t['approval'] === 'auto') ?>> Automatisch uitgeven</label></div>

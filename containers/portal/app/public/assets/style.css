@@ -203,3 +203,10 @@ ol.codes{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 24px
 .tplform legend{font-weight:700;padding:0 6px}
 .checks{display:flex;flex-wrap:wrap;gap:4px 18px}.checks label{font-weight:400;display:flex;gap:6px;align-items:center;margin:6px 0}
 .ok-c{color:var(--ok)}
+.check.inl{display:inline-flex;margin:0 0 0 8px;font-size:inherit}
+.tplc.off{cursor:default;border-style:dashed}.tplc.off:hover{border-color:var(--line)}.tplc.off input[type=text]{display:block}
+.tplc details summary{list-style:none;display:inline-block;margin-top:4px;cursor:pointer}.tplc details summary::-webkit-details-marker{display:none}
+.inline-form{display:flex;flex-wrap:wrap;gap:6px;align-items:center}.inline-form select,.inline-form input{width:auto;min-width:0;margin:0}
+button.linkish{background:none;border:0;padding:0;color:var(--brand);cursor:pointer;font:inherit;text-decoration:underline}
+details>summary.btn{list-style:none;display:inline-block;cursor:pointer}details>summary.btn::-webkit-details-marker{display:none}
+#ops-live pre.logs{max-height:40vh}

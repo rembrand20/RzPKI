@@ -51,6 +51,44 @@ final class Agent
         return $j;
     }
 
+    /** Stuurt een bestand naar de agent (backup uploaden). */
+    public function upload(string $path, string $file): array
+    {
+        $fh = fopen($file, 'rb');
+        $ch = curl_init('http://agent/v1/' . ltrim($path, '/'));
+        curl_setopt_array($ch, [CURLOPT_UNIX_SOCKET_PATH => $this->socket, CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 1800,
+            CURLOPT_UPLOAD => true, CURLOPT_INFILE => $fh, CURLOPT_INFILESIZE => filesize($file),
+            CURLOPT_HTTPHEADER => ['Content-Type: application/octet-stream', 'Expect:']]);
+        $res = curl_exec($ch);
+        $code = curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+        curl_close($ch);
+        fclose($fh);
+        $j = json_decode((string)$res, true);
+        if (!is_array($j) || $code >= 400) {
+            throw new HttpError(400, (string)($j['error'] ?? 'Uploaden naar de agent mislukt'));
+        }
+        return $j;
+    }
+
+    /** Geeft de uitvoer van de agent direct door aan de browser (backup downloaden). */
+    public function passthru(string $path): bool
+    {
+        $ch = curl_init('http://agent/v1/' . ltrim($path, '/'));
+        $ok = true;
+        curl_setopt_array($ch, [CURLOPT_UNIX_SOCKET_PATH => $this->socket, CURLOPT_TIMEOUT => 1800,
+            CURLOPT_WRITEFUNCTION => function ($c, $data) use (&$ok) {
+                if (curl_getinfo($c, CURLINFO_RESPONSE_CODE) !== 200) {
+                    $ok = false;
+                    return 0;
+                }
+                echo $data;
+                return strlen($data);
+            }]);
+        curl_exec($ch);
+        curl_close($ch);
+        return $ok;
+    }
+
     public function status(): array
     {
         try {

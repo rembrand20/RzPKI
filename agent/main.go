@@ -15,6 +15,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -412,8 +413,27 @@ func handle(w http.ResponseWriter, r *http.Request) {
 		}
 		return json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(v)
 	}
-	readOnly := path == "status" || path == "root/pending-key" || strings.HasPrefix(path, "jobs/") || strings.HasPrefix(path, "logs/")
-	isJob := path == "root/start" || path == "root/stop"
+	// streams (geen JSON, geen actie-lock)
+	switch path {
+	case "backup/download":
+		backupDownload(w, r.URL.Query().Get("name"))
+		return
+	case "backup/upload":
+		if r.Method != http.MethodPost && r.Method != http.MethodPut {
+			writeJSON(w, 405, map[string]string{"error": "POST vereist"})
+			return
+		}
+		res, err := backupUpload(r)
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, res)
+		return
+	}
+	readOnly := path == "status" || path == "root/pending-key" || strings.HasPrefix(path, "jobs/") || strings.HasPrefix(path, "logs/") ||
+		path == "backup/key" || path == "backup/list" || path == "backup/check" || path == "ops/status" || path == "ops/request"
+	isJob := path == "root/start" || path == "root/stop" || path == "backup/restore"
 	if !readOnly {
 		if !mu.TryLock() {
 			writeJSON(w, 409, map[string]string{"error": "er loopt al een actie op de PKI; wacht tot die klaar is"})
@@ -485,6 +505,58 @@ func handle(w http.ResponseWriter, r *http.Request) {
 		res, err = logs(strings.TrimPrefix(path, "logs/"), n)
 	case path == "portal/reload":
 		res, err = portalReload()
+	case path == "backup/key":
+		res, err = backupKeyInfo()
+	case path == "backup/newkey":
+		res, err = backupNewKey()
+	case path == "backup/confirm":
+		var q struct {
+			Code string `json:"code"`
+		}
+		if err = decode(&q); err == nil {
+			res, err = backupConfirmKey(q.Code)
+		}
+	case path == "backup/discard":
+		_ = os.Remove(filepath.Join(stateDir, "backup.pub.pending"))
+		res = map[string]any{"ok": true}
+	case path == "backup/list":
+		res, err = backupList()
+	case path == "backup/delete":
+		var q restoreReq
+		if err = decode(&q); err == nil {
+			res, err = backupDelete(q.Name)
+		}
+	case path == "backup/check":
+		var q restoreReq
+		if err = decode(&q); err == nil {
+			res, err = backupCheck(q)
+		}
+	case path == "backup/restore":
+		var q restoreReq
+		if err = decode(&q); err == nil {
+			res, err = backupRestoreJob(q)
+			jobStarted = err == nil
+		}
+	case path == "ops/status":
+		n, _ := strconv.Atoi(r.URL.Query().Get("lines"))
+		res, err = opsStatus(r.URL.Query().Get("log"), n)
+	case path == "ops/request":
+		var q opsReq
+		if err = decode(&q); err == nil {
+			res, err = opsRequest(q)
+		}
+	case path == "ops/config":
+		var c opsConfig
+		if err = decode(&c); err == nil {
+			res, err = opsConfigure(c)
+		}
+	case path == "ops/sshkey":
+		var q struct {
+			Renew bool `json:"renew"`
+		}
+		if err = decode(&q); err == nil {
+			res, err = sftpKey(q.Renew)
+		}
 	default:
 		if isJob {
 			mu.Unlock()
@@ -516,6 +588,16 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 
 func main() {
 	log.SetFlags(0)
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "backup":
+			log.SetOutput(io.Discard)
+			os.Exit(backupCLI(os.Args[2:]))
+		case "version":
+			fmt.Println(version)
+			return
+		}
+	}
 	_ = os.MkdirAll(filepath.Dir(socketPath), 0o750)
 	_ = os.MkdirAll(stateDir, 0o700)
 	_ = os.Remove(socketPath)
