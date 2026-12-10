@@ -230,6 +230,10 @@ final class Pki
         if ($s['root_installed'] !== '1') {
             throw new HttpError(409, 'Installeer eerst de root CA.');
         }
+        if ($s['ica_installed'] === '1') {
+            // anders worden de bestaande CA-sleutel en provisioner-sleutels overschreven
+            throw new HttpError(409, 'De intermediate CA is al geïnstalleerd.');
+        }
         $agent = App::agent();
         $step('Sleutel en CSR voor de intermediate maken');
         $csr = $agent->call('ca/prepare', ['cn' => $s['ica_cn'], 'key_type' => $s['ica_key']])['csr'];
@@ -284,7 +288,25 @@ final class Pki
         } catch (\Throwable) {
             // herlaadt bij volgende herstart
         }
-        App::audit('portal_cert_issued', $fqdn);
+        App::audit('portal_cert_issued', $fqdn, App::user()['username'] ?? 'system');
+    }
+
+    /** Vernieuw het portal-certificaat automatisch als het binnen 30 dagen verloopt (max. 1 poging per uur). */
+    public static function renewPortalCertIfDue(): void
+    {
+        $s = App::settings();
+        $exp = (int)($s['portal_cert_expires'] ?? 0);
+        if ($s['ica_installed'] !== '1' || $exp === 0 || $exp - time() > 30 * 86400
+            || (int)($s['portal_cert_try'] ?? 0) > time() - 3600) {
+            return;
+        }
+        App::saveSettings(['portal_cert_try' => (string)time()]);
+        try {
+            self::issuePortalCert();
+        } catch (\Throwable $e) {
+            error_log('Portal-certificaat vernieuwen mislukt: ' . $e->getMessage());
+            App::audit('portal_cert_renew_failed', $e->getMessage(), 'system');
+        }
     }
 
     /** Intermediate-CRL van step-ca, 1 uur gecached. */

@@ -172,12 +172,21 @@ func cmdConfig(args []string) error {
 		srv = "https://" + strings.TrimPrefix(srv, "http://")
 	}
 	host := strings.TrimPrefix(strings.TrimPrefix(srv, "https://"), "http://")
+	if i := strings.IndexByte(host, '/'); i >= 0 {
+		host = host[:i]
+	}
+	if h, _, e := net.SplitHostPort(host); e == nil && !devHTTP {
+		host = h // de publieke CA-bestanden staan altijd op poort 80
+	}
 	// Root via HTTP ophalen (bootstrap) en fingerprint laten bevestigen
 	res, err := (&http.Client{Timeout: 20 * time.Second}).Get("http://" + host + "/ca/root.pem")
 	if err != nil {
 		return fmt.Errorf("root ophalen mislukt: %w", err)
 	}
 	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return fmt.Errorf("root ophalen mislukt: HTTP %d (is de root CA al geïnstalleerd?)", res.StatusCode)
+	}
 	rootPEM, _ := io.ReadAll(res.Body)
 	blk, _ := pem.Decode(rootPEM)
 	if blk == nil {
@@ -281,7 +290,7 @@ func cmdRequest(args []string) error {
 	if err != nil {
 		return err
 	}
-	if *kind != "code" && len(dns)+len(ips)+len(emails) == 0 {
+	if *kind != "code" && len(dns)+len(ips)+len(emails) == 0 && !strings.ContainsAny(*cn, " ,;") {
 		if d, i, _, e := splitSANs(*cn); e == nil {
 			dns, ips = d, i
 		}

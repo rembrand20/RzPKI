@@ -97,6 +97,11 @@ func systemctl(args ...string) error {
 func containerState(name string) string {
 	out, err := run("", "podman", "inspect", "--format", "{{.State.Status}}", name)
 	if err != nil {
+		// Quadlet draait containers met --rm: een gestopte container bestaat niet meer.
+		// Is de quadlet er wel, dan is hij geïnstalleerd maar uit.
+		if _, e := os.Stat(filepath.Join(quadletDir, name+".container")); e == nil {
+			return "stopped"
+		}
 		return "absent"
 	}
 	return strings.TrimSpace(out)

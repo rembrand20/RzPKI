@@ -101,17 +101,16 @@ route('GET', '/login', function () {
 route('POST', '/login', function () {
     App::checkCsrf();
     $ip = $_SERVER['REMOTE_ADDR'] ?? '';
-    $fails = $_SESSION['fails'] ?? [];
-    $fails = array_filter($fails, fn($t) => $t > time() - 300);
-    if (count($fails) >= 8) {
+    // Per IP tellen (via de audit-log), niet per sessie: een sessiecookie kan een aanvaller gewoon weggooien.
+    $st = App::$db->prepare("SELECT COUNT(*) FROM audit WHERE action = 'login_failed' AND ip = ? AND ts > ?");
+    $st->execute([$ip, time() - 300]);
+    if ((int)$st->fetchColumn() >= 8) {
         App::flash('Te veel mislukte pogingen, wacht 5 minuten.', 'err');
         redirect('/login');
     }
     $u = App::getUser(strtolower(post('username')));
     if (!$u || !$u['active'] || !password_verify(post('password'), $u['pwhash'])) {
-        $fails[] = time();
-        $_SESSION['fails'] = $fails;
-        App::audit('login_failed', $ip, post('username'));
+        App::audit('login_failed', $ip, mb_substr(post('username'), 0, 32));
         App::flash('Onjuiste gebruikersnaam of wachtwoord', 'err');
         redirect('/login');
     }
@@ -371,14 +370,14 @@ route('POST', '/request', function () {
             throw new HttpError(400, 'Common Name is verplicht (max 64 tekens).');
         }
         $sans = Crypto::parseSans(post('sans'));
-        if ($kind !== 'code' && !$sans['dns'] && !$sans['ip'] && !$sans['email']) {
+        if ($kind !== 'code' && !$sans['dns'] && !$sans['ip'] && !$sans['email'] && !preg_match('/[\s,;]/', $cn)) {
             try {
                 $sans = Crypto::parseSans($cn); // CN als SAN gebruiken als het een geldige naam/IP is
             } catch (HttpError) {
-                if ($kind === 'web') {
-                    throw new HttpError(400, 'Geef minimaal één DNS-naam of IP op als SAN.');
-                }
             }
+        }
+        if ($kind === 'web' && !$sans['dns'] && !$sans['ip']) {
+            throw new HttpError(400, 'Geef minimaal één DNS-naam of IP op als SAN.');
         }
         if ($kind === 'code') {
             $sans = ['dns' => [], 'ip' => [], 'email' => array_slice($sans['email'], 0, 1)];
@@ -677,6 +676,7 @@ route('GET', '/api/v1/requests/(\d+)', function (string $id) {
 // ====================================================================== dispatch
 try {
     App::boot();
+    Pki::renewPortalCertIfDue();
     if (!$isApi) {
         App::startSession();
     }

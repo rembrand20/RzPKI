@@ -4,4 +4,5 @@ COPY rzpki-root /usr/local/bin/rzpki-root
 RUN chmod 755 /usr/local/bin/rzpki-root && mkdir -p /ca && chmod 700 /ca
 VOLUME /ca
 # De container doet niets zelf; de agent voert commando's uit via `podman exec`.
-CMD ["sleep", "infinity"]
+# PID 1 moet op SIGTERM reageren, anders duurt elke 'stop' 10 seconden (daarna SIGKILL).
+CMD ["/bin/sh", "-c", "trap 'exit 0' TERM INT; sleep infinity & wait"]

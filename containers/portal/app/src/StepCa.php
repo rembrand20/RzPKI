@@ -162,10 +162,14 @@ final class StepCa
         $ku = '{{- if typeIs "*rsa.PublicKey" .Insecure.CR.PublicKey }}["keyEncipherment", "digitalSignature"]{{- else }}["digitalSignature"]{{- end }}';
         $orgJ = json_encode($org);
         $crl = json_encode([$crlUrl]);
-        $tls = fn(string $eku) => <<<TPL
+        // ACME: SAN's = de gevalideerde identifiers. JWK (portal/CLI): SAN's letterlijk uit de CSR. Zonder SAN's
+        // in de CSR vult step-ca anders de CN in als DNS-naam (bijv. "DNS:Jan Laptop" of "DNS:Rehman Code Signing").
+        $csrSans = '"dnsNames": {{ toJson .Insecure.CR.DNSNames }}, "ipAddresses": {{ toJson .Insecure.CR.IPAddresses }}, '
+            . '"emailAddresses": {{ toJson .Insecure.CR.EmailAddresses }}';
+        $tls = fn(string $eku, string $sans) => <<<TPL
 {
   "subject": {"commonName": {{ toJson .Subject.CommonName }}, "organization": $orgJ},
-  "sans": {{ toJson .SANs }},
+  $sans,
   "keyUsage": $ku,
   "extKeyUsage": $eku,
   "basicConstraints": {"isCA": false},
@@ -173,13 +177,13 @@ final class StepCa
 }
 TPL;
         return [
-            'web.tpl'    => $tls('["serverAuth", "clientAuth"]'),
-            'acme.tpl'   => $tls('["serverAuth", "clientAuth"]'),
-            'client.tpl' => $tls('["clientAuth"]'),
+            'web.tpl'    => $tls('["serverAuth", "clientAuth"]', $csrSans),
+            'acme.tpl'   => $tls('["serverAuth", "clientAuth"]', '"sans": {{ toJson .SANs }}'),
+            'client.tpl' => $tls('["clientAuth"]', $csrSans),
             'code.tpl'   => <<<TPL
 {
   "subject": {"commonName": {{ toJson .Insecure.CR.Subject.CommonName }}, "organization": $orgJ},
-  "sans": {{ toJson .SANs }},
+  "emailAddresses": {{ toJson .Insecure.CR.EmailAddresses }},
   "keyUsage": ["digitalSignature"],
   "extKeyUsage": ["codeSigning"],
   "basicConstraints": {"isCA": false},
