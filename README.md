@@ -1,4 +1,4 @@
-# RzPKI — eigen interne PKI met portal
+# Rz//PKI — eigen interne PKI met portal
 
 Een complete interne PKI voor thuis of een lab, op **Rocky Linux** met **rootless Podman**:
 

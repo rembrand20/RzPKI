@@ -1,4 +1,4 @@
-// rzpki - command line client voor het RzPKI-portal (Linux en Windows).
+// rzpki - command line client voor het Rz//PKI-portal (Linux en Windows).
 //
 //	rzpki config  --server https://pki.example --token rzp_...   (haalt root op, vraagt fingerprint te bevestigen)
 //	rzpki trust                                                  (root CA in de OS-trust store zetten)
@@ -621,7 +621,7 @@ func run(name string, args ...string) error {
 }
 
 func usage() {
-	fmt.Fprintf(os.Stderr, `rzpki %s - RzPKI command line client
+	fmt.Fprintf(os.Stderr, `rzpki %s - Rz//PKI command line client
 
 Gebruik:
   rzpki config  --server https://pki.example --token rzp_... [--fingerprint SHA256]

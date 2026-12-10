@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  RzPKI installatie — Rocky Linux 9/10
+#  Rz//PKI installatie — Rocky Linux 9/10
 #
 #  Installeert: gebruiker 'rzpki' (rootless Podman), host-agent, MariaDB- en
 #  portal-container. De root CA en intermediate CA installeer je daarna vanuit
@@ -151,7 +151,7 @@ IP=$(hostname -I | awk '{print $1}')
 cat <<EOF
 
 =============================================================================
- RzPKI draait.
+ Rz//PKI draait.
 
    Portal:   https://$IP/   (eenmalig self-signed certificaat)
 

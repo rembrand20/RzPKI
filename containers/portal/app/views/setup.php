@@ -1,6 +1,6 @@
 <?php namespace RzPKI; $title = 'Eerste installatie'; ?>
 <div class="narrow card">
-  <h1>Welkom bij RzPKI</h1>
+  <h1>Welkom bij Rz//PKI</h1>
   <p class="mute">Maak het eerste beheerdersaccount aan. Daarna vul je de PKI-instellingen in en installeer je de root en intermediate vanuit het portal.</p>
   <form method="post" action="/setup"><?= csrf_field() ?>
     <label>Gebruikersnaam</label><input type="text" name="username" value="admin" required>

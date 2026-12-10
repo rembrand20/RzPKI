@@ -9,6 +9,7 @@ require __DIR__ . '/../src/StepCa.php';
 require __DIR__ . '/../src/Crypto.php';
 require __DIR__ . '/../src/Services.php';
 require __DIR__ . '/../src/Bundle.php';
+require __DIR__ . '/../src/Brand.php';
 require __DIR__ . '/../views/_ui.php';
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
@@ -267,14 +268,14 @@ function vaultKey(bool $required = false): string
     $f = $_FILES['vault_key_file'] ?? null;
     if ($f && !empty($f['tmp_name']) && is_uploaded_file($f['tmp_name'])) {
         if ((int)$f['size'] > 8192) {
-            throw new HttpError(400, 'Dit is geen RzPKI root-sleutel (bestand te groot).');
+            throw new HttpError(400, 'Dit is geen Rz//PKI root-sleutel (bestand te groot).');
         }
         $k = (string)file_get_contents($f['tmp_name']);
     } elseif (is_string($_POST['vault_key'] ?? null)) {
         $k = trim($_POST['vault_key']);
     }
     if ($k !== '' && !str_contains($k, '-----BEGIN RZPKI VAULT KEY-----')) {
-        throw new HttpError(400, 'Dit is geen RzPKI root-sleutel (verwacht een .key-bestand dat begint met "-----BEGIN RZPKI VAULT KEY-----").');
+        throw new HttpError(400, 'Dit is geen Rz//PKI root-sleutel (verwacht een .key-bestand dat begint met "-----BEGIN RZPKI VAULT KEY-----").');
     }
     if ($required && $k === '') {
         throw new HttpError(400, 'Kies het root-sleutelbestand (.key) of plak de inhoud.');
@@ -478,7 +479,7 @@ route('POST', '/certs/download', function () {
         throw new HttpError(404, 'Geen van de gekozen certificaten gevonden.');
     }
     App::audit('certs_downloaded', count($used) . ' certificaten: ' . implode(', ', array_keys($used)));
-    $files['LEESMIJ.txt'] = "RzPKI - " . count($used) . " certificaten\r\n\r\nEen map per certificaat. Privesleutels zitten hier niet in;\r\n"
+    $files['LEESMIJ.txt'] = "Rz//PKI - " . count($used) . " certificaten\r\n\r\nEen map per certificaat. Privesleutels zitten hier niet in;\r\n"
         . "die download je eenmalig per aanvraag in het portal.\r\n";
     header('Cache-Control: no-store');
     App::download(Crypto::zip($files), 'rzpki-certificaten-' . date('Ymd-His') . '.zip', 'application/zip');

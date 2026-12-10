@@ -1,39 +1,88 @@
 <?php namespace RzPKI; $p = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH);
-$nav = function (string $href, string $label, bool $on) { echo '<a class="item' . ($on ? ' on' : '') . '" href="' . $href . '">' . $label . '</a>'; }; ?>
+// Iconen (24x24, lijn) voor de zijbalk
+$ic = [
+    'dash' => '<rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/>',
+    'certs' => '<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h7"/><path d="M14 3l5 5v3"/><path d="M14 3v5h5"/><circle cx="17.5" cy="16" r="2.8"/><path d="M16 18.5 15.5 22l2-1 2 1-.5-3.5"/>',
+    'pending' => '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+    'new' => '<circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/>',
+    'mine' => '<path d="M9 6h11M9 12h11M9 18h11"/><circle cx="4.5" cy="6" r="1.2"/><circle cx="4.5" cy="12" r="1.2"/><circle cx="4.5" cy="18" r="1.2"/>',
+    'acme' => '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M12 15h5"/>',
+    'rpm' => '<path d="M21 8 12 3 3 8v8l9 5 9-5z"/><path d="m3 8 9 5 9-5M12 13v8"/>',
+    'pki' => '<path d="M12 3 4 6v6c0 4.5 3.4 8 8 9 4.6-1 8-4.5 8-9V6z"/><rect x="9" y="11" width="6" height="5" rx="1"/><path d="M10 11V9.5a2 2 0 0 1 4 0V11"/>',
+    'settings' => '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
+    'users' => '<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0"/><path d="M16 4.5a3.5 3.5 0 0 1 0 7M21.5 20a6.5 6.5 0 0 0-4-6"/>',
+    'account' => '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
+    'logout' => '<path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3"/><path d="m10 16-4-4 4-4M6 12h10"/>',
+];
+$nav = function (string $href, string $icon, string $label, bool $on, string $extra = '') use ($ic) {
+    echo '<a class="' . ($on ? 'on' : '') . '" href="' . $href . '"' . ($on ? ' aria-current="page"' : '') . '><svg viewBox="0 0 24 24" aria-hidden="true">'
+        . $ic[$icon] . '</svg><span>' . $label . '</span>' . $extra . '</a>';
+}; ?>
 <!doctype html>
 <html lang="nl">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title><?= e($title ?? 'RzPKI') ?></title>
+<title><?= e(($title ?? '') !== '' ? $title . ' · ' . Brand::NAME : Brand::NAME) ?></title>
+<script src="/assets/theme.js"></script>
+<?= Brand::head() ?>
 <link rel="stylesheet" href="/assets/style.css">
 </head>
+<?php if (!$user): ?>
+<body class="auth">
+<div class="login-wrap">
+  <?= Brand::hudBg() ?>
+  <div class="login-col">
+    <div class="brand-big"><?= Brand::logo(true) ?></div>
+    <?php foreach ($flashes as [$k, $m]): ?><div class="flash <?= e($k) ?>"><?= e($m) ?></div><?php endforeach; ?>
+    <?= $content ?>
+    <div class="theme-seg small-seg" role="group" aria-label="Thema">
+      <button type="button" data-theme-set="auto">Auto</button><button type="button" data-theme-set="light">Licht</button><button type="button" data-theme-set="dark">Donker</button>
+    </div>
+  </div>
+</div>
+<?php else: ?>
 <body>
-<header><div class="nav">
-  <a class="logo" href="/">Rz<span>PKI</span></a>
-  <?php if ($user): ?>
-    <?php $nav('/', 'Dashboard', $p === '/'); ?>
-    <?php $nav('/certs', 'Certificaten', str_starts_with($p, '/certs')); ?>
-    <?php if (App::can('approver')): $n = count(Requests::list(null, 'pending')); ?>
-      <a class="item<?= str_starts_with($p, '/pending') ? ' on' : '' ?>" href="/pending">Pending<?= $n ? " <span class=\"badge\">$n</span>" : '' ?></a>
-    <?php endif; ?>
-    <?php $nav('/request', '+ Aanvragen', $p === '/request'); ?>
-    <?php $nav('/requests', 'Mijn aanvragen', str_starts_with($p, '/requests')); ?>
-    <?php $nav('/acme', 'ACME &amp; CLI', in_array($p, ['/acme', '/downloads', '/tokens'], true)); ?>
-    <?php if (App::can('approver')) $nav('/gpg', 'RPM-signing', str_starts_with($p, '/gpg')); ?>
+<div class="app">
+<aside class="side">
+  <div class="side-top">
+    <a class="brand" href="/"><?= Brand::logo() ?></a>
+    <label class="nav-toggle" for="nav-t" aria-label="Menu"><svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></svg></label>
+  </div>
+  <input type="checkbox" id="nav-t" class="nav-t" hidden>
+  <div class="side-body">
+  <nav>
+    <?php $nav('/', 'dash', 'Dashboard', $p === '/'); ?>
+    <?php $nav('/certs', 'certs', 'Certificaten', str_starts_with($p, '/certs')); ?>
+    <?php if (App::can('approver')) { $n = count(Requests::list(null, 'pending'));
+        $nav('/pending', 'pending', 'Pending', str_starts_with($p, '/pending'), $n ? '<b class="badge">' . $n . '</b>' : ''); } ?>
+    <?php $nav('/request', 'new', 'Aanvragen', $p === '/request'); ?>
+    <?php $nav('/requests', 'mine', 'Mijn aanvragen', str_starts_with($p, '/requests')); ?>
+    <?php $nav('/acme', 'acme', 'ACME &amp; CLI', in_array($p, ['/acme', '/downloads', '/tokens'], true)); ?>
+    <?php if (App::can('approver')) $nav('/gpg', 'rpm', 'RPM-signing', str_starts_with($p, '/gpg')); ?>
     <?php if ($user['role'] === 'admin'): ?>
-      <?php $nav('/pki', 'PKI', str_starts_with($p, '/pki')); ?>
-      <?php $nav('/settings', 'Instellingen', $p === '/settings'); ?>
-      <?php $nav('/users', 'Gebruikers', $p === '/users' || $p === '/audit'); ?>
+      <div class="grp">Beheer</div>
+      <?php $nav('/pki', 'pki', 'PKI', str_starts_with($p, '/pki')); ?>
+      <?php $nav('/settings', 'settings', 'Instellingen', $p === '/settings'); ?>
+      <?php $nav('/users', 'users', 'Gebruikers', $p === '/users' || $p === '/audit'); ?>
     <?php endif; ?>
-    <span class="sp"></span>
-    <a class="item" href="/account"><?= e($user['username']) ?> · <?= e(App::ROLES[$user['role']]) ?></a>
-    <a class="item" href="/logout">Uitloggen</a>
-  <?php endif; ?>
-</div></header>
+  </nav>
+  <div class="side-foot">
+    <div class="theme-seg" role="group" aria-label="Thema">
+      <button type="button" data-theme-set="auto" title="Volgt je systeem">Auto</button><button type="button" data-theme-set="light">Licht</button><button type="button" data-theme-set="dark">Donker</button>
+    </div>
+    <nav>
+      <?php $nav('/account', 'account', e($user['username']) . ' <small>' . e(App::ROLES[$user['role']]) . '</small>', $p === '/account'); ?>
+      <?php $nav('/logout', 'logout', 'Uitloggen', false); ?>
+    </nav>
+  </div>
+  </div>
+</aside>
 <main>
 <?php foreach ($flashes as [$k, $m]): ?><div class="flash <?= e($k) ?>"><?= e($m) ?></div><?php endforeach; ?>
 <?= $content ?>
 </main>
+</div>
+<?php endif; ?>
 <script src="/assets/app.js"></script>
 </body>
 </html>

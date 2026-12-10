@@ -1,4 +1,4 @@
-// RzPKI - kleine scripts (geen externe bibliotheken; CSP: script-src 'self')
+// Rz//PKI - kleine scripts (geen externe bibliotheken; CSP: script-src 'self')
 (function () {
   'use strict';
 
@@ -9,7 +9,7 @@
     var $ = function (x) { return document.getElementById(x); };
     var render = function (d) {
       $('job-title').textContent = d.title || 'Bezig…';
-      document.title = (d.done ? '' : d.percent + '% · ') + (d.title || 'RzPKI');
+      document.title = (d.done ? '' : d.percent + '% · ') + (d.title || 'Rz//PKI');
       var pct = d.done && !d.error ? 100 : Math.max(3, d.percent || 0);
       $('job-bar').style.width = pct + '%';
       $('job-bar').className = 'bar' + (d.error ? ' err' : (d.done ? ' ok' : ''));
@@ -156,6 +156,20 @@
     if (all) { all.addEventListener('change', function () { picks().forEach(function (p) { p.checked = all.checked; }); upd(); }); }
     picks().forEach(function (p) { p.addEventListener('change', upd); });
     upd();
+  });
+
+  // Thema: Auto / Licht / Donker
+  var setTheme = function (t) {
+    try { if (t === 'auto') { localStorage.removeItem('rzpki-theme'); } else { localStorage.setItem('rzpki-theme', t); } } catch (e) { /* geen opslag */ }
+    if (t === 'auto') { document.documentElement.removeAttribute('data-theme'); } else { document.documentElement.setAttribute('data-theme', t); }
+    document.querySelectorAll('[data-theme-set]').forEach(function (b) {
+      var on = b.getAttribute('data-theme-set') === t;
+      b.classList.toggle('on', on); b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
+  };
+  setTheme(document.documentElement.getAttribute('data-theme') || 'auto');
+  document.querySelectorAll('[data-theme-set]').forEach(function (b) {
+    b.addEventListener('click', function () { setTheme(b.getAttribute('data-theme-set')); });
   });
 
   // Bevestiging voor ingrijpende acties

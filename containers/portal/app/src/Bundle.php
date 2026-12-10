@@ -95,7 +95,7 @@ final class Bundle
             '.cer' => 'certificaat in DER-formaat (macOS, Java, apparaten)',
             '.pem' => 'CA-certificaat (PEM)',
         ];
-        $t = "RzPKI - $title\r\n\r\n";
+        $t = "Rz//PKI - $title\r\n\r\n";
         foreach ($names as $n) {
             if ($n === 'LEESMIJ.txt') {
                 continue;
@@ -110,7 +110,7 @@ final class Bundle
             $t .= str_pad($n, 42) . " $d\r\n";
         }
         if ($withKey) {
-            $t .= "\r\nDe privesleutel staat niet meer op de RzPKI-server en is niet opnieuw te downloaden.\r\n";
+            $t .= "\r\nDe privesleutel staat niet meer op de Rz//PKI-server en is niet opnieuw te downloaden.\r\n";
         }
         return $t;
     }

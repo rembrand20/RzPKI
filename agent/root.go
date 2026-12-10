@@ -23,7 +23,7 @@ import (
 
 const rootQuadlet = `# Beheerd door rzpki-agent - root CA (offline: geen netwerk, standaard uit)
 [Unit]
-Description=RzPKI offline root CA
+Description=Rz//PKI offline root CA
 
 [Container]
 Image=%s
@@ -266,7 +266,7 @@ func checkPass(p string) error {
 
 func checkVaultKey(k string) error {
 	if len(k) > 8192 || !strings.Contains(k, "-----BEGIN RZPKI VAULT KEY-----") {
-		return fail("dit is geen RzPKI root-sleutel (verwacht '-----BEGIN RZPKI VAULT KEY-----')")
+		return fail("dit is geen Rz//PKI root-sleutel (verwacht '-----BEGIN RZPKI VAULT KEY-----')")
 	}
 	return nil
 }

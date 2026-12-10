@@ -141,11 +141,11 @@ func encodePriv(k *privKey) string {
 	raw = append(raw, k.x.Bytes()...)
 	fp := fingerprint(k.pubBytes())
 	var b strings.Builder
-	b.WriteString("# RzPKI root-vault sleutel (ML-KEM-1024 + X25519, hybride post-quantum)\n")
+	b.WriteString("# Rz//PKI root-vault sleutel (ML-KEM-1024 + X25519, hybride post-quantum)\n")
 	fmt.Fprintf(&b, "# Vingerafdruk: %s\n", fp)
 	fmt.Fprintf(&b, "# Aangemaakt:   %s\n", time.Now().UTC().Format(time.RFC3339))
 	b.WriteString("# Bewaar dit bestand op minimaal twee veilige plekken. Zonder deze sleutel\n")
-	b.WriteString("# kan de root CA nooit meer worden aangezet. RzPKI bewaart hem niet.\n")
+	b.WriteString("# kan de root CA nooit meer worden aangezet. Rz//PKI bewaart hem niet.\n")
 	b.Write(pem.EncodeToMemory(&pem.Block{Type: pemType, Bytes: raw}))
 	return b.String()
 }
@@ -157,7 +157,7 @@ func parsePriv(text []byte) (*privKey, error) {
 		var blk *pem.Block
 		blk, rest = pem.Decode(rest)
 		if blk == nil {
-			return nil, errors.New("geen RzPKI vault-sleutel gevonden (verwacht '-----BEGIN RZPKI VAULT KEY-----')")
+			return nil, errors.New("geen Rz//PKI vault-sleutel gevonden (verwacht '-----BEGIN RZPKI VAULT KEY-----')")
 		}
 		if blk.Type != pemType {
 			continue

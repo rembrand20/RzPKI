@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# RzPKI backup — draai als root:  sudo /opt/rzpki/deploy/rzpki-backup.sh /pad/naar/backupmap
+# Rz//PKI backup — draai als root:  sudo /opt/rzpki/deploy/rzpki-backup.sh /pad/naar/backupmap
 # Maakt één tar.gz met: alle Podman-volumes (root CA, step-ca, portal), een MariaDB-dump en de config.
 # Het root-volume bevat alleen het post-quantum versleutelde archief (root.vault) en de publieke sleutel.
 # Zonder de losse vault-sleutel (.key) én de root-passphrase is de root niet te gebruiken: bewaar die apart.

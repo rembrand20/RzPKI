@@ -111,7 +111,7 @@ func parseCert(p string) (*x509.Certificate, error) {
 // ------------------------------------------------------------------ quadlets
 const caQuadlet = `# Beheerd door rzpki-agent - intermediate CA (step-ca)
 [Unit]
-Description=RzPKI intermediate CA (step-ca)
+Description=Rz//PKI intermediate CA (step-ca)
 After=rzpki-db.service
 Requires=rzpki-db.service
 

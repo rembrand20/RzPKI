@@ -26,7 +26,7 @@
         <div><label>Downloadwachtwoord <span class="hint">min. 10 tekens</span></label><input type="password" name="key_password" minlength="10" autocomplete="new-password"></div>
         <div><label>Herhaal wachtwoord</label><input type="password" name="key_password2" minlength="10" autocomplete="new-password"></div>
       </div>
-      <p class="small mute">De privésleutel wordt direct versleuteld met dit wachtwoord (Argon2id); RzPKI bewaart het wachtwoord niet.
+      <p class="small mute">De privésleutel wordt direct versleuteld met dit wachtwoord (Argon2id); Rz//PKI bewaart het wachtwoord niet.
         Na goedkeuring download je sleutel + certificaat <b>één keer</b> als PFX of ZIP (met dit wachtwoord); daarna wordt de sleutel van de server gewist.
         Ben je het wachtwoord kwijt, dan moet je een nieuwe aanvraag doen.</p>
     </div>
