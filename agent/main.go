@@ -535,7 +535,8 @@ func handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	readOnly := path == "status" || path == "root/pending-key" || strings.HasPrefix(path, "jobs/") || strings.HasPrefix(path, "logs/") ||
-		path == "backup/key" || path == "backup/list" || path == "backup/check" || path == "ops/status" || path == "ops/request"
+		path == "backup/key" || path == "backup/list" || path == "backup/check" || path == "ops/status" || path == "ops/request" ||
+		strings.HasPrefix(path, "scan/")
 	isJob := path == "root/start" || path == "root/stop" || path == "backup/restore"
 	if !readOnly {
 		if !mu.TryLock() {
@@ -651,6 +652,13 @@ func handle(w http.ResponseWriter, r *http.Request) {
 			res, err = backupRestoreJob(q)
 			jobStarted = err == nil
 		}
+	case path == "scan/start":
+		var q scanReq
+		if err = decode(&q); err == nil {
+			res, err = scanStart(q)
+		}
+	case path == "scan/status":
+		res, err = scanStatus(r.URL.Query().Get("results") == "1")
 	case path == "ops/status":
 		n, _ := strconv.Atoi(r.URL.Query().Get("lines"))
 		res, err = opsStatus(r.URL.Query().Get("log"), n)

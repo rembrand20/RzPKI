@@ -87,5 +87,39 @@ $hints = ['fqdn' => 'Maak in AdGuard een DNS-rewrite naar deze server. Wordt de 
   <?php endif; ?>
   <div class="actions"><button class="primary">Opslaan</button></div>
 </div>
+<div class="card" id="ha"><h2>Home Assistant</h2>
+  <p class="mute">Stuurt elke 5 minuten de status van <?= e(Brand::NAME) ?> naar Home Assistant als sensoren: certificaten die bijna verlopen, de root-CRL, of de CA draait, problemen op het netwerk, de laatste backup en updates. In Home Assistant hoef je niets in te stellen.</p>
+  <label class="check"><input type="checkbox" name="ha_enabled" <?= ($old['ha_enabled'] ?? $s['ha_enabled']) === '1' ? 'checked' : '' ?>> Koppeling aan</label>
+  <div class="row">
+    <div><label>Adres van Home Assistant</label><input type="text" name="ha_url" value="<?= e($old['ha_url'] ?? $s['ha_url']) ?>" placeholder="http://homeassistant.thuis.lan:8123"></div>
+    <div><label>Langlevend toegangstoken</label><input type="password" name="ha_token" autocomplete="new-password" placeholder="<?= $s['ha_token'] !== '' ? '•••••••• (opgeslagen)' : '' ?>">
+      <div class="hint">In Home Assistant: je profiel → Beveiliging → Langlevende toegangstokens → Token aanmaken. Wordt versleuteld opgeslagen.<?php if ($s['ha_token'] !== ''): ?> <label class="check inl"><input type="checkbox" name="ha_token_clear"> wissen</label><?php endif; ?></div></div>
+  </div>
+  <label class="check"><input type="checkbox" name="ha_verify" <?= ($old['ha_verify'] ?? $s['ha_verify']) === '1' ? 'checked' : '' ?>> Certificaat van Home Assistant controleren (bij https; een certificaat van deze PKI wordt vertrouwd)</label>
+  <?php if ($s['ha_enabled'] === '1'): ?><p class="small <?= $s['ha_last_error'] !== '' ? 'err-c' : 'mute' ?>"><?= $s['ha_last_error'] !== ''
+      ? 'Laatste poging mislukt (' . fmt_ts((int)$s['ha_last_error_at']) . '): ' . e($s['ha_last_error'])
+      : ((int)$s['ha_last_ok'] ? 'Laatst bijgewerkt: ' . fmt_ts((int)$s['ha_last_ok']) . '.' : 'Nog niet bijgewerkt; dat gebeurt binnen 5 minuten.') ?></p><?php endif; ?>
+  <div class="actions"><button formaction="/settings/hatest" formnovalidate>Nu versturen (test)</button> <button class="primary">Opslaan</button></div>
+  <?php if ($haTest): ?><div class="flash <?= $haTest['ok'] ? 'ok' : 'err' ?>" id="ha-result" style="white-space:normal">
+    <?php if ($haTest['ok']): ?><strong>Gelukt.</strong> <?= count($haTest['sensors']) ?> sensoren bijgewerkt in Home Assistant:<div class="mono small"><?= e(implode(', ', $haTest['sensors'])) ?></div>
+    <?php else: ?><strong>Mislukt.</strong> <?= e($haTest['error']) ?><?php endif; ?></div><?php endif; ?>
+  <details><summary>Sensoren en voorbeelden voor Home Assistant</summary>
+    <p class="small">Sensoren: <code>binary_sensor.rzpki_ok</code> (aan = er is een probleem; de lijst staat in het attribuut <em>problemen</em>), <code>binary_sensor.rzpki_ca_online</code>,
+    <code>sensor.rzpki_bijna_verlopen</code>, <code>sensor.rzpki_eerstvolgend_verloop</code> (dagen), <code>sensor.rzpki_root_crl_dagen</code>, <code>sensor.rzpki_netwerk_problemen</code>,
+    <code>sensor.rzpki_certificaten_geldig</code>, <code>sensor.rzpki_wachten_op_goedkeuring</code>, <code>sensor.rzpki_laatste_backup</code>, <code>binary_sensor.rzpki_update</code>.</p>
+    <p class="small">Melding op je telefoon als er iets mis is (automation in YAML):</p>
+<pre>alias: RzPKI probleem
+triggers:
+  - trigger: state
+    entity_id: binary_sensor.rzpki_ok
+    to: "on"
+actions:
+  - action: notify.mobile_app_jouw_telefoon
+    data:
+      title: RzPKI
+      message: "{{ state_attr('binary_sensor.rzpki_ok', 'problemen') | join(' ') }}"</pre>
+    <p class="small">Deze sensoren bestaan tot Home Assistant opnieuw start; binnen 5 minuten zijn ze terug. Liever zelf ophalen? <code>GET https://<?= e($s['fqdn']) ?>/api/v1/status</code> met een API-token van een beheerder (ACME &amp; CLI → API-tokens) geeft hetzelfde als JSON, bijvoorbeeld voor een <code>rest</code>-sensor.</p>
+  </details>
+</div>
 <div class="actions"><button class="primary">Opslaan</button> <button name="go" value="pki">Opslaan en naar PKI-installatie →</button></div>
 </form>

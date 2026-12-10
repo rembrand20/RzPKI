@@ -18,6 +18,9 @@ final class Mailer
         'notify_requests' => 'Nieuwe certificaataanvragen die goedgekeurd moeten worden (naar goedkeurders)',
         'notify_decisions' => 'Aanvraag goedgekeurd of afgewezen (naar de aanvrager)',
         'notify_system' => 'Updates en backups: beschikbaar, gelukt of mislukt (naar beheerders)',
+        'notify_expiry' => 'Certificaten die bijna verlopen, 30/14/7/1 dagen vooraf (naar de aanvrager en beheerders); ook de root-CRL en de CA\'s zelf',
+        'notify_network' => 'Problemen gevonden bij de netwerkscan, alleen als er iets veranderd is (naar beheerders)',
+        'notify_weekly' => 'Weekoverzicht op maandagochtend (naar beheerders)',
     ];
 
     /** Verloop van de laatste send(): regels "> ..." (wij), "< ..." (server) en "* ..." (info). Inloggegevens worden gemaskeerd. */

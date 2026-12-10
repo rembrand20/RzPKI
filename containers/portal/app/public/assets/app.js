@@ -399,4 +399,24 @@
     });
     port.addEventListener('input', check);
   })();
+  // Netwerkscan: voortgang tonen en de pagina verversen als de scan klaar is
+  (function () {
+    var box = document.querySelector('[data-scan-running]');
+    if (!box || box.getAttribute('data-scan-running') !== '1') { return; }
+    var bar = box.querySelector('[data-scan-bar]'), txt = box.querySelector('[data-scan-text]');
+    var tick = function () {
+      fetch('/network/status', { credentials: 'same-origin', cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (j) {
+        if (j.total) { bar.style.width = Math.round(100 * j.done / j.total) + '%'; txt.textContent = j.done + ' van ' + j.total + ' · ' + j.found + ' gevonden'; }
+        if (j.running) { setTimeout(tick, 1500); } else { location.reload(); }
+      }).catch(function () { setTimeout(tick, 4000); });
+    };
+    setTimeout(tick, 1000);
+  })();
+  // Installatiehulp: paneel van het gekozen apparaat tonen
+  document.querySelectorAll('select[data-deploy]').forEach(function (sel) {
+    var box = sel.closest('details') || document;
+    sel.addEventListener('change', function () {
+      box.querySelectorAll('[data-deploy-panel]').forEach(function (p) { p.hidden = p.getAttribute('data-deploy-panel') !== sel.value; });
+    });
+  });
 })();

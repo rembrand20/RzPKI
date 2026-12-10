@@ -219,7 +219,51 @@ Onder **Instellingen → Mail** vul je een SMTP-server in (STARTTLS, TLS of zond
 
 - toegangsverzoeken voor templates (naar beheerders) en de beslissing (naar de aanvrager);
 - certificaataanvragen die op goedkeuring wachten (naar goedkeurders) en goedkeuring of afwijzing (naar de aanvrager);
-- systeem: nieuwe versie beschikbaar, update gelukt of teruggedraaid, mislukte backup.
+- systeem: nieuwe versie beschikbaar, update gelukt of teruggedraaid, mislukte backup;
+- certificaten die bijna verlopen (naar de aanvrager én de beheerders), zie hieronder;
+- problemen die de netwerkscan vindt (alleen als er iets veranderd is);
+- een weekoverzicht op maandagochtend.
+
+## Verlopen voorkomen
+
+- **Verloopmails.** Een certificaat krijgt een mail op de waarschuwingstermijn van zijn template (standaard 30 dagen), en daarna op 14, 7 en 1 dag(en) vooraf. De mail gaat naar de aanvrager en de beheerders, met een link om met één klik te vernieuwen en (als de netwerkscan het weet) op welke apparaten het certificaat draait. Is er al een nieuwer certificaat met dezelfde namen, dan komt er geen mail. ACME-certificaten vernieuwen zichzelf; daarvoor komt alleen een mail op 7 en 1 dag(en) vooraf, als het vernieuwen kennelijk niet lukt.
+- **Root-CRL en de CA's.** De root-CRL geeft een mail op 30, 14, 7, 3 en 1 dag(en) vooraf; de intermediate en de root zelf op 365, 180, 90, 30 en 7 dagen.
+- **Vernieuwen met één klik.** Op een aanvraag (en vanaf het certificaat) staat **Vernieuwen**: een nieuwe aanvraag met dezelfde namen, hetzelfde template en dezelfde geldigheid. Kies een nieuwe sleutel (aanbevolen) of laat dezelfde CSR opnieuw tekenen. Een template met goedkeuring gaat ook bij vernieuwen langs een goedkeurder.
+- **Tijdlijn.** Per aanvraag en certificaat zie je wanneer het is aangevraagd, goedgekeurd, gedownload, vernieuwd of ingetrokken, en door wie.
+- **Installatiehulp.** Bij de download staat per apparaat hoe je het certificaat installeert: Proxmox VE en Backup Server, TrueNAS, AdGuard Home, UniFi OS en zelf gehoste UniFi Network, SABnzbd, Home Assistant, Synology, Nginx Proxy Manager, Linux (nginx/Apache) en Windows (IIS/RDP), met de bestandsnamen uit je download.
+
+## Netwerkscan
+
+**Beheer → Netwerk** zoekt TLS-diensten op je netwerk. Je geeft zelf op wat er gescand wordt: bereiken (`192.168.2.0/24`, `192.168.2.10-50`), losse namen of IP-adressen, en namen met een poort (`truenas.thuis.lan:443`). De poorten vul je zelf aan (standaard 443, 8443, 8006, 8007, 9443, 5001, 8080, 9090, 636, 853, 993, 995, 465). De agent scant vanaf de host, dus ook apparaten buiten het containernetwerk.
+
+Per dienst zie je welk certificaat erop staat en wie het uitgaf, wanneer het verloopt, en of het:
+- vertrouwd wordt door deze PKI (ook de vorige root tijdens een rootwissel) of door een publieke CA;
+- een **onvolledige keten** heeft (de intermediate wordt niet meegestuurd), zelfondertekend is of door een onbekende CA is uitgegeven;
+- bij de **naam** past waarmee je het apparaat aanspreekt (bij IP-adressen via reverse DNS);
+- in de goede volgorde staat, niet verlopen of ingetrokken is, en of er al een **nieuwer certificaat** klaarstaat dat nog niet is geïnstalleerd.
+
+Een certificaat van deze PKI wordt gekoppeld aan het uitgegeven certificaat. Een dienst die je niet wilt volgen, zet je op **Negeren**. Scannen kan met de hand of automatisch (elke dag of elke week). Een naam blijft in de lijst staan als hij niet meer reageert, zodat je ziet dat een apparaat wegvalt.
+
+## Home Assistant
+
+Onder **Instellingen → Home Assistant** vul je het adres van Home Assistant in (bijv. `http://homeassistant.thuis.lan:8123`) en een langlevend toegangstoken. De portal stuurt dan elke 5 minuten sensoren naar Home Assistant; in Home Assistant hoef je niets in te stellen:
+
+| Sensor | Betekenis |
+|---|---|
+| `binary_sensor.rzpki_ok` | aan = er is een probleem (lijst in het attribuut `problemen`) |
+| `binary_sensor.rzpki_ca_online` | draait de intermediate CA |
+| `sensor.rzpki_bijna_verlopen` | aantal certificaten dat binnen 30 dagen verloopt |
+| `sensor.rzpki_eerstvolgend_verloop` | dagen tot het eerstvolgende certificaat verloopt |
+| `sensor.rzpki_root_crl_dagen` | dagen tot de root-CRL verloopt |
+| `sensor.rzpki_netwerk_problemen` | diensten met een probleem volgens de netwerkscan |
+| `sensor.rzpki_laatste_backup` | tijdstip van de laatste geslaagde backup |
+| `binary_sensor.rzpki_update` | update beschikbaar |
+
+Met **Nu versturen (test)** zie je meteen of het werkt. Bij https wordt het certificaat van Home Assistant gecontroleerd; een certificaat van deze PKI wordt vertrouwd. Liever zelf ophalen? `GET /api/v1/status` met een API-token van een beheerder geeft hetzelfde als JSON.
+
+## Root op je apparaten
+
+`http://<fqdn>/ca` is een pagina voor iedereen, zonder inloggen en ook via gewoon http (zodat een nieuw apparaat hem al kan openen). Er staat een QR-code voor je telefoon, de SHA-256-vingerafdruk om te controleren, een profiel voor iPhone, iPad en Mac (`/ca/root.mobileconfig`) en stappen voor Android, Windows, Linux en containers.
 
 ## Updates
 
@@ -323,6 +367,10 @@ De agent heeft een ontwikkel-build zonder Podman en systemd: `go build -tags dev
 - root vervangen bij een vergeten passphrase: bestaande certificaten geldig onder de nieuwe én de oude root, oude CRL blijft staan, overgang afronden, en verder gaan na een onderbreking
 - backups: herstelcode, versleuteling, planning, bewaartermijn, doellocatie (map), ophalen, uploaden; databases terugzetten met behoud van intrekkingen; volledig herstel via de CLI
 - updates via een test-repository: gelukte update, en een kapotte release die automatisch wordt teruggedraaid (inclusief database)
+- testmail met diagnose: gelukt, verkeerde poort bij TLS en STARTTLS, fout wachtwoord, certificaat niet vertrouwd, dichte poort, onbekende naam
+- netwerkscan tegen testservers: volledige keten, keten zonder intermediate, zelfondertekend, naam die niet klopt, onbekende naam, negeren
+- verloopmails, netwerkmail en weekoverzicht (geen dubbele mails bij een tweede run); Home Assistant tegen een test-API (goed en fout token, dichte poort); `/api/v1/status`
+- vernieuwen met nieuwe sleutel en met dezelfde CSR, tijdlijn, installatiehulp, de root-pagina en het iOS-profiel
 
 **Nog niet getest op een echte Rocky-host:**
 - `install.sh`, de Quadlets en de agent in combinatie met echte Podman (o.a. de `tmpfs` van de root en de multi-stage image-build)
@@ -335,7 +383,7 @@ Meld problemen gerust.
 
 ```
 install.sh                 installatie op de host
-agent/                     rzpki-agent (Go, alleen stdlib; ook backup en herstel)
+agent/                     rzpki-agent (Go, alleen stdlib; ook backup, herstel en de netwerkscan)
 cli/                       rzpki CLI (Go, alleen stdlib)
 containers/root/           root CA-image (Rocky minimal + OpenSSL + rzpki-root + rzpki-vault)
 containers/root/vault/     rzpki-vault: ML-KEM-1024 + X25519 versleuteling van de root (Go)
