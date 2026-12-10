@@ -431,7 +431,52 @@ route('GET', '/settings', function () {
     App::require('admin');
     $old = $_SESSION['settings_old'] ?? [];
     unset($_SESSION['settings_old']);
-    App::view('settings', ['fields' => SETTING_FIELDS, 'old' => $old]);
+    $mt = $_SESSION['mail_test'] ?? null;
+    unset($_SESSION['mail_test']);
+    $ml = App::$db->query("SELECT ts, username, action, detail FROM audit WHERE action IN ('mail_sent', 'mail_failed', 'mail_test') ORDER BY id DESC LIMIT 15")->fetchAll();
+    App::view('settings', ['fields' => SETTING_FIELDS, 'old' => $old, 'mailTest' => $mt, 'mailLog' => $ml]);
+});
+// Testmail met de waarden uit het formulier, zonder iets op te slaan.
+route('POST', '/settings/mailtest', function () {
+    $me = App::require('admin');
+    $old = [];
+    foreach (['smtp_host', 'smtp_port', 'smtp_security', 'smtp_user', 'smtp_from', 'smtp_from_name', 'mail_test_to'] as $k) {
+        $old[$k] = substr(post($k), 0, 300);
+    }
+    $old['smtp_verify'] = isset($_POST['smtp_verify']) ? '1' : '0';
+    $pw = (string)($_POST['smtp_pass'] ?? '');
+    $c = ['host' => $old['smtp_host'], 'port' => (int)$old['smtp_port'],
+        'security' => isset(Mailer::SECURITY[$old['smtp_security']]) ? $old['smtp_security'] : 'starttls',
+        'user' => $old['smtp_user'], 'pass' => $pw !== '' ? $pw : (isset($_POST['smtp_pass_clear']) ? '' : App::unseal(App::setting('smtp_pass'))),
+        'from' => $old['smtp_from'], 'from_name' => str_replace(["\r", "\n"], '', $old['smtp_from_name']), 'verify' => $old['smtp_verify'] === '1'];
+    $to = $old['mail_test_to'] !== '' ? $old['mail_test_to'] : (string)($me['email'] ?? '');
+    $res = ['to' => $to, 'at' => time(), 'ok' => false, 'reply' => '', 'error' => '', 'hint' => '', 'log' => [],
+        'saved' => $c['host'] === App::setting('smtp_host') && (string)$c['port'] === App::setting('smtp_port')
+            && $c['security'] === App::setting('smtp_security') && $c['user'] === App::setting('smtp_user')
+            && $c['from'] === App::setting('smtp_from') && $old['smtp_verify'] === App::setting('smtp_verify') && $pw === ''];
+    try {
+        if ($c['host'] !== '' && !preg_match('/^[A-Za-z0-9.-]{1,253}$|^\[[0-9a-fA-F:.]+\]$/', $c['host'])) {
+            throw new \RuntimeException('SMTP-server: alleen een hostnaam of IP-adres');
+        }
+        if ($c['port'] < 1 || $c['port'] > 65535) {
+            throw new \RuntimeException('SMTP-poort: 1 tot 65535');
+        }
+        if (!filter_var($to, FILTER_VALIDATE_EMAIL)) {
+            throw new \RuntimeException('geen geldig ontvangeradres (vul er een in, of zet een e-mailadres bij Mijn account)');
+        }
+        $res['reply'] = Mailer::send([$to], 'Testmail van ' . Brand::NAME,
+            "Hallo {$me['username']},\n\nDit is een testmail van " . Brand::NAME . ".\nServer: $c[host]:$c[port] (" . Mailer::SECURITY[$c['security']] . ")\n\nKomt deze aan, dan werken de mailinstellingen.", $c);
+        $res['ok'] = true;
+        App::audit('mail_test', "→ $to via $c[host]:$c[port]: " . $res['reply']);
+    } catch (\Throwable $e) {
+        $res['error'] = $e->getMessage();
+        $res['hint'] = Mailer::hint($res['error'], $c);
+        App::audit('mail_test', "→ $to via $c[host]:$c[port] MISLUKT: " . $res['error']);
+    }
+    $res['log'] = array_slice(Mailer::$log, 0, 200);
+    $_SESSION['mail_test'] = $res;
+    $_SESSION['settings_old'] = $old;
+    redirect('/settings#mail');
 });
 route('POST', '/settings', function () {
     App::checkCsrf();
@@ -546,19 +591,6 @@ route('POST', '/settings', function () {
             App::flash('Instellingen staan opgeslagen, maar het portal-certificaat kon niet opnieuw worden uitgegeven: '
                 . $e->getMessage() . ' Probeer het later via PKI → Portal-certificaat vernieuwen (de intermediate CA moet draaien).', 'err');
         }
-    }
-    if (($_POST['go'] ?? '') === 'mailtest') {
-        $me = App::user();
-        try {
-            if (!filter_var($me['email'] ?? '', FILTER_VALIDATE_EMAIL)) {
-                throw new \RuntimeException('je account heeft geen e-mailadres (stel het in op Mijn account)');
-            }
-            Mailer::send([$me['email']], 'Testmail van ' . Brand::NAME, "Hallo {$me['username']},\n\nDe mailinstellingen van " . Brand::NAME . " werken.");
-            App::flash('Testmail verstuurd naar ' . $me['email'] . '.');
-        } catch (\Throwable $e) {
-            App::flash('Testmail mislukt: ' . $e->getMessage(), 'err');
-        }
-        redirect('/settings#mail');
     }
     redirect(($_POST['go'] ?? '') === 'pki' ? '/pki' : '/settings');
 });

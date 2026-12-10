@@ -215,7 +215,7 @@ Alleen beheerders maken en wijzigen templates. Mag je een template niet gebruike
 
 ## Mail (SMTP)
 
-Onder **Instellingen → Mail** vul je een SMTP-server in (STARTTLS, TLS of zonder; met of zonder login). Het wachtwoord staat versleuteld in de database. Met **Testmail sturen** controleer je de instellingen. Je kiest zelf welke meldingen er gaan:
+Onder **Instellingen → Mail** vul je een SMTP-server in (STARTTLS, TLS of zonder; met of zonder login). Het wachtwoord staat versleuteld in de database. Met **Testmail sturen** probeer je de ingevulde waarden uit, ook vóór het opslaan en naar een adres naar keuze. Je ziet dan of de mailserver de mail heeft aangenomen (met zijn antwoord, bijv. `250 queued as …`) of waarom hij is geweigerd, met een tip (verkeerde poort bij TLS/STARTTLS, certificaat niet vertrouwd, inloggen mislukt, afzender geweigerd) en het hele gesprek met de server (wachtwoord gemaskeerd). Onder **Laatst verstuurde mails** staan de recente mails en tests, verstuurd of mislukt. Let op de combinatie: STARTTLS hoort bij poort 587, TLS/SSL bij poort 465. Je kiest zelf welke meldingen er gaan:
 
 - toegangsverzoeken voor templates (naar beheerders) en de beslissing (naar de aanvrager);
 - certificaataanvragen die op goedkeuring wachten (naar goedkeurders) en goedkeuring of afwijzing (naar de aanvrager);

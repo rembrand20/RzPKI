@@ -379,4 +379,24 @@
   document.querySelectorAll('form[data-confirm]').forEach(function (f) {
     f.addEventListener('submit', function (ev) { if (!confirm(f.getAttribute('data-confirm'))) { ev.preventDefault(); } });
   });
+  // SMTP: poort meenemen bij wisselen van beveiliging, en waarschuwen bij een vreemde combinatie
+  (function () {
+    var sec = document.querySelector('select[name=smtp_security]'), port = document.querySelector('input[name=smtp_port]');
+    var warn = document.getElementById('smtp-portwarn');
+    if (!sec || !port || !warn) { return; }
+    var def = { tls: 465, starttls: 587, none: 25 };
+    var check = function () {
+      var p = parseInt(port.value, 10), s = sec.value, t = '';
+      if (s === 'tls' && (p === 25 || p === 587)) { t = 'Poort ' + p + ' gebruikt normaal STARTTLS, niet TLS/SSL. Kies STARTTLS, of poort 465 bij TLS/SSL.'; }
+      else if (s === 'starttls' && p === 465) { t = 'Poort 465 gebruikt normaal TLS/SSL (direct versleuteld), niet STARTTLS. Kies TLS/SSL, of poort 587 bij STARTTLS.'; }
+      else if (s === 'none' && (p === 465 || p === 587)) { t = 'Poort ' + p + ' vraagt normaal om versleuteling; zonder beveiliging weigert de server vaak het inloggen.'; }
+      warn.textContent = t; warn.hidden = t === '';
+    };
+    sec.addEventListener('change', function () {
+      var p = parseInt(port.value, 10);
+      if (!p || p === 25 || p === 465 || p === 587) { port.value = def[sec.value] || p; }
+      check();
+    });
+    port.addEventListener('input', check);
+  })();
 })();

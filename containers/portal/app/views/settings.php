@@ -50,13 +50,42 @@ $hints = ['fqdn' => 'Maak in AdGuard een DNS-rewrite naar deze server. Wordt de 
     <div><label>Afzender (e-mailadres)</label><input type="email" name="smtp_from" value="<?= e($old['smtp_from'] ?? $s['smtp_from']) ?>" placeholder="pki@example.nl"></div>
     <div><label>Afzendernaam</label><input type="text" name="smtp_from_name" value="<?= e($old['smtp_from_name'] ?? $s['smtp_from_name']) ?>" placeholder="<?= e(Brand::NAME) ?>"></div>
   </div>
-  <label class="check"><input type="checkbox" name="smtp_verify" <?= $s['smtp_verify'] === '1' ? 'checked' : '' ?>> Certificaat van de mailserver controleren (aanbevolen)</label>
+  <label class="check"><input type="checkbox" name="smtp_verify" <?= ($old['smtp_verify'] ?? $s['smtp_verify']) === '1' ? 'checked' : '' ?>> Certificaat van de mailserver controleren (aanbevolen)</label>
+  <?php $pw = Mailer::portWarning($old['smtp_security'] ?? $s['smtp_security'], (int)($old['smtp_port'] ?? $s['smtp_port'])); ?>
+  <p class="flash warn" id="smtp-portwarn" <?= $pw === '' ? 'hidden' : '' ?>><?= e($pw) ?></p>
+  <h3>Testen</h3>
+  <p class="hint">Stuurt een testmail met de waarden hierboven, ook als je ze nog niet hebt opgeslagen. Er wordt niets opgeslagen.</p>
+  <div class="row">
+    <div><label>Testmail naar</label><input type="email" name="mail_test_to" value="<?= e($old['mail_test_to'] ?? '') ?>" placeholder="<?= e($user['email'] ?: 'naam@example.nl') ?>"><div class="hint">Leeg = je eigen adres<?= $user['email'] ? ' (' . e($user['email']) . ')' : '' ?>.</div></div>
+  </div>
+  <div class="actions"><button formaction="/settings/mailtest" formnovalidate>Testmail sturen</button></div>
+  <?php if ($mailTest): $mt = $mailTest; ?>
+  <div class="flash <?= $mt['ok'] ? 'ok' : 'err' ?>" id="mail-result" style="white-space:normal">
+    <?php if ($mt['ok']): ?>
+    <div><strong>Verstuurd.</strong> De mailserver heeft de testmail naar <?= e($mt['to']) ?> aangenomen<?= $mt['reply'] !== '' ? ': ' . e($mt['reply']) : '' ?>.</div>
+    <div class="small">Komt hij niet binnen? Kijk in de spammap. De server heeft hem aangenomen, dus een probleem zit dan verderop (spamfilter, SPF/DKIM, doorsturen).</div>
+    <?php else: ?>
+    <div><strong>Mislukt.</strong> <?= e($mt['error']) ?></div>
+    <?php if ($mt['hint'] !== ''): ?><div style="margin-top:6px"><strong>Tip:</strong> <?= e($mt['hint']) ?></div><?php endif; ?>
+    <?php endif; ?>
+    <?php if (!$mt['saved']): ?><div class="small" style="margin-top:6px">Let op: deze test gebruikte waarden die nog niet zijn opgeslagen. Klik op Opslaan om ze te bewaren.</div><?php endif; ?>
+    <?php if ($mt['log']): ?><details <?= $mt['ok'] ? '' : 'open' ?>><summary>Gesprek met de mailserver</summary><pre><?= e(implode("\n", $mt['log'])) ?></pre></details><?php endif; ?>
+  </div>
+  <?php endif; ?>
   <h3>Meldingen</h3>
   <?php foreach (Mailer::NOTIFY as $k => $l): ?>
   <label class="check"><input type="checkbox" name="<?= $k ?>" <?= $s[$k] === '1' ? 'checked' : '' ?>> <?= e($l) ?></label>
   <?php endforeach; ?>
   <p class="hint">Meldingen gaan naar het e-mailadres dat bij de gebruiker staat (Gebruikers of Mijn account).</p>
-  <div class="actions"><button name="go" value="mailtest">Opslaan en testmail sturen naar <?= e($user['email'] ?: 'mij') ?></button></div>
+  <?php if ($mailLog): ?>
+  <details><summary>Laatst verstuurde mails (<?= count($mailLog) ?>)</summary>
+  <div class="tbl"><table><tr><th>Tijd</th><th>Soort</th><th>Details</th></tr>
+  <?php foreach ($mailLog as $m): ?><tr><td class="small"><?= e(date('d-m-Y H:i', (int)$m['ts'])) ?></td>
+    <td><?= $m['action'] === 'mail_failed' || str_contains((string)$m['detail'], 'MISLUKT') ? '<span class="err-c">mislukt</span>' : '<span class="ok-c">verstuurd</span>' ?><?= $m['action'] === 'mail_test' ? ' <span class="mute small">(test)</span>' : '' ?></td>
+    <td class="small mono"><?= e((string)$m['detail']) ?></td></tr><?php endforeach; ?>
+  </table></div></details>
+  <?php endif; ?>
+  <div class="actions"><button class="primary">Opslaan</button></div>
 </div>
 <div class="actions"><button class="primary">Opslaan</button> <button name="go" value="pki">Opslaan en naar PKI-installatie →</button></div>
 </form>
