@@ -12,7 +12,7 @@ final class App
     public const DEFAULTS = [
         'fqdn' => 'pki.thuis.example.nl', 'org' => 'RzPKI', 'country' => 'NL',
         'root_cn' => 'RzPKI Root CA', 'root_days' => '7300', 'root_key' => 'rsa4096', 'root_crl_days' => '180',
-        'name_constraints' => '', 'portal_sans' => '',
+        'name_constraints' => '', 'portal_sans' => '', 'keyvault_pub' => '', 'keyvault_fp' => '', 'keyvault_pending_pub' => '', 'key_purge_try' => '0',
         'ica_cn' => 'RzPKI Issuing CA', 'ica_days' => '3650', 'ica_key' => 'rsa3072',
         'acme_days' => '90', 'web_days' => '397', 'client_days' => '397', 'code_days' => '1095',
         'allow_self_approve' => '1',
@@ -68,7 +68,7 @@ final class App
         }
         // kolommen toegevoegd in latere versies
         foreach (['requests' => ['key_downloaded_at INT'],
-                  'users' => ['totp_secret VARCHAR(255)', 'totp_last BIGINT', 'wa_handle VARCHAR(64)']] as $tbl => $cols) {
+                  'users' => ['totp_secret VARCHAR(255)', 'totp_last BIGINT', 'wa_handle VARCHAR(64)', 'uk_pub VARCHAR(64)', 'uk_sec TEXT']] as $tbl => $cols) {
             foreach ($cols as $col) {
                 try {
                     self::$db->exec("ALTER TABLE $tbl ADD COLUMN $col");
@@ -242,6 +242,7 @@ final class App
         }
         self::$db->prepare('INSERT INTO users(username, fullname, email, role, pwhash, active, created_at) VALUES(?,?,?,?,?,1,?)')
             ->execute([$u, $full, $mail, $role, password_hash($pw, PASSWORD_DEFAULT), time()]);
+        KeyVault::newUserKey($u, $pw);
     }
 
     // ------------------------------------------------------------ audit / flash

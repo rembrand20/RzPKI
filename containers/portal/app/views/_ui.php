@@ -43,16 +43,27 @@ function vault_key_fields(bool $required = false): void
         . ($required ? '<p class="small mute">De sleutel gaat alleen in het geheugen naar de root-container en wordt nergens opgeslagen.</p>' : '');
 }
 
+/** Upload/plakveld voor de kluissleutel van de sleutelkluis. */
+function kv_key_fields(string $name = 'kv_key', string $label = 'Kluissleutel'): void
+{
+    echo '<label>' . e($label) . ' <span class="hint">het .key-bestand van de sleutelkluis · alleen in het geheugen gebruikt</span></label>'
+        . '<input type="file" name="' . e($name) . '_file" accept=".key,.txt,.pem">'
+        . '<details><summary class="small">of plak de inhoud</summary><textarea name="' . e($name) . '" class="mono" rows="6" '
+        . 'placeholder="-----BEGIN RZPKI KEYVAULT KEY-----"></textarea></details>';
+}
+
 /**
- * Downloadpaneel met schuifjes. $mode: 'request' (eventueel met sleutel), 'cert' of 'bulk' (zonder sleutel).
- * Staat binnen een <form>; de lijst "Je krijgt" wordt door app.js bijgewerkt.
+ * Downloadpaneel met schuifjes ($mode: request, cert of bulk); staat binnen een <form>, app.js werkt "Je krijgt" bij.
+ * $keyMode: '' (geen sleutel), owner (accountwachtwoord), legacy (downloadwachtwoord van een
+ * oude aanvraag), vault (beheerder met kluissleutel), unlinked (sleutel bestaat maar is niet te openen).
  */
-function download_panel(string $mode, string $name, bool $hasKey = false, string $subtitle = ''): void
+function download_panel(string $mode, string $name, string $keyMode = '', string $subtitle = ''): void
 {
     $s = App::settings();
-    $sw = function (string $k, string $title, string $sub, bool $badge = false) {
+    $hasKey = in_array($keyMode, ['owner', 'legacy', 'vault'], true);
+    $sw = function (string $k, string $title, string $sub) {
         $on = Bundle::OPTIONS[$k] ? ' checked' : '';
-        echo '<label class="sw"><span class="t"><b>' . e($title) . ($badge ? ' <span class="once">eenmalig</span>' : '') . '</b><span>'
+        echo '<label class="sw"><span class="t"><b>' . e($title) . '</b><span>'
             . e($sub) . '</span></span><span class="tg"><input type="checkbox" name="' . $k . '" value="1" data-k="' . $k . '"' . $on
             . '><i></i></span></label>';
     };
@@ -62,7 +73,9 @@ function download_panel(string $mode, string $name, bool $hasKey = false, string
     $sw('ica', 'Intermediate CA', $s['ica_cn'] . ' — servers sturen deze mee');
     $sw('root', 'Root CA', $s['root_cn'] . ' — meestal al op het apparaat');
     if ($hasKey) {
-        $sw('key', 'Privésleutel', 'staat versleuteld klaar · daarna van de server gewist', true);
+        $sw('key', $mode === 'bulk' ? 'Privésleutels' : 'Privésleutel', $mode === 'bulk'
+            ? 'van je eigen certificaten die in de sleutelkluis staan'
+            : 'staat versleuteld in de sleutelkluis · zo vaak als je wilt');
     }
     echo '</div><div><p class="sub">Formaat <span class="mute">(meerdere mag)</span></p>';
     $sw('pem', 'PEM', 'Linux, nginx, Apache, Home Assistant');
@@ -72,17 +85,27 @@ function download_panel(string $mode, string $name, bool $hasKey = false, string
     echo '</div></div>';
     echo '<p class="sub" style="margin-top:14px">Je krijgt</p><ul class="files" data-files></ul>';
     echo '<p class="small err-c" data-dl-err hidden></p>';
-    if ($hasKey) {
-        echo '<div data-keybox><div class="row" style="margin-top:12px">'
-            . '<div><label>Downloadwachtwoord <span class="hint">gekozen bij de aanvraag · ontsleutelt de sleutel en beveiligt de PFX</span></label>'
-            . '<input type="password" name="key_password" autocomplete="off"></div>'
-            . '<div><label>Sleutel als PEM</label><select name="keyenc" data-k="keyenc"><option value="0">onversleuteld (nginx, Home Assistant)</option>'
-            . '<option value="1">versleuteld met het downloadwachtwoord (PKCS#8)</option></select></div></div>'
-            . '<div class="flash err" style="margin-top:10px"><b>Let op: de privésleutel kan maar één keer.</b> Zet nu alle formaten aan die je nodig hebt; '
-            . 'direct na het downloaden wordt de sleutel van de server gewist.</div>'
-            . '<label class="check"><input type="checkbox" name="confirm_once" data-confirm-once> Ik begrijp dat de privésleutel hierna <b>niet</b> opnieuw te downloaden is</label></div>';
+    if ($keyMode === 'unlinked') {
+        echo '<div class="flash warn" style="margin-top:12px">De privésleutel staat in de sleutelkluis, maar is niet meer aan je account gekoppeld '
+            . '(je wachtwoord is door een beheerder opnieuw ingesteld). Vraag een beheerder om je sleutels opnieuw te koppelen.</div>';
     }
-    echo '<div data-pfxpw' . ($hasKey ? ' hidden' : '') . '><div class="row" style="margin-top:12px"><div><label>PFX-wachtwoord <span class="hint">optioneel; leeg = zonder wachtwoord</span></label>'
-        . '<input type="password" name="pfx_password" autocomplete="off"></div><div></div></div></div>';
+    if ($hasKey) {
+        echo '<div data-keybox><div class="row" style="margin-top:12px"><div>';
+        if ($keyMode === 'vault') {
+            echo '<label>Kluissleutel <span class="hint">het .key-bestand van de sleutelkluis · wordt alleen in het geheugen gebruikt</span></label>'
+                . '<input type="file" name="kv_key_file" accept=".key,.pem,.txt">';
+        } elseif ($keyMode === 'legacy') {
+            echo '<label>Downloadwachtwoord <span class="hint">gekozen bij deze (oude) aanvraag · daarna gaat de sleutel de kluis in en gebruik je je accountwachtwoord</span></label>'
+                . '<input type="password" name="unlock_password" autocomplete="off">';
+        } else {
+            echo '<label>Je accountwachtwoord <span class="hint">ontgrendelt de sleutel · alleen in het geheugen ontsleuteld</span></label>'
+                . '<input type="password" name="unlock_password" autocomplete="current-password">';
+        }
+        echo '</div><div><label>Sleutel als PEM</label><select name="keyenc" data-k="keyenc"><option value="0">onversleuteld (nginx, Home Assistant)</option>'
+            . '<option value="1">versleuteld met een wachtwoord (PKCS#8)</option></select></div></div></div>';
+    }
+    echo '<div data-pfxpw hidden><div class="row" style="margin-top:12px"><div><label><span data-pwlabel>PFX-wachtwoord</span> '
+        . '<span class="hint" data-pwhint data-opt="optioneel; leeg = zonder wachtwoord" data-req="verplicht met sleutel · min. 8 tekens">optioneel; leeg = zonder wachtwoord</span></label>'
+        . '<input type="password" name="pfx_password" autocomplete="new-password"></div><div></div></div></div>';
     echo '</div>';
 }

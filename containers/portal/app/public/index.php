@@ -12,6 +12,7 @@ require __DIR__ . '/../src/Bundle.php';
 require __DIR__ . '/../src/Brand.php';
 require __DIR__ . '/../src/Qr.php';
 require __DIR__ . '/../src/Mfa.php';
+require __DIR__ . '/../src/KeyVault.php';
 require __DIR__ . '/../views/_ui.php';
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
@@ -148,6 +149,7 @@ route('POST', '/login', function () {
         App::flash('Onjuiste gebruikersnaam of wachtwoord', 'err');
         redirect('/login');
     }
+    KeyVault::ensureUserKey($u['username'], post('password')); // persoonlijk sleutelslot voor de sleutelkluis
     if (Mfa::enabled($u['username'])) {
         session_regenerate_id(true);
         $_SESSION = ['mfa_pending' => ['user' => $u['username'], 'ts' => time(), 'next' => post('next', '/')], 'last' => time()];
@@ -368,6 +370,7 @@ route('POST', '/account', function () {
     } else {
         App::$db->prepare('UPDATE users SET pwhash = ? WHERE username = ?')
             ->execute([password_hash(post('new'), PASSWORD_DEFAULT), $u['username']]);
+        KeyVault::changeUserPassword($u['username'], post('current'), post('new'));
         App::audit('password_changed');
         App::flash('Wachtwoord gewijzigd');
     }
@@ -500,7 +503,43 @@ route('POST', '/settings', function () {
 });
 route('GET', '/pki', function () {
     App::require('admin');
-    App::view('pki', ['st' => App::agent()->status(), 'crl' => Pki::rootCrlInfo()]);
+    App::view('pki', ['st' => App::agent()->status(), 'crl' => Pki::rootCrlInfo(), 'kv' => KeyVault::stats()]);
+});
+// ---- sleutelkluis: kluissleutel maken (eenmalig tonen), controleren, opnieuw koppelen
+route('POST', '/pki/keyvault/new', function () {
+    App::checkCsrf();
+    App::require('admin');
+    $k = KeyVault::vaultNew();
+    App::saveSettings(['keyvault_pending_pub' => $k['pub']]);
+    App::audit('keyvault_key_new', (string)$k['fingerprint']);
+    header('Cache-Control: no-store');
+    // De geheime sleutel wordt niet bewaard: alleen nu tonen en downloaden.
+    App::view('keyvault_key', ['key' => $k['key'], 'fp' => $k['fingerprint'], 'replace' => KeyVault::vaultActive()]);
+});
+route('POST', '/pki/keyvault/confirm', function () {
+    App::checkCsrf();
+    App::require('admin');
+    $pending = App::setting('keyvault_pending_pub');
+    if ($pending === '') {
+        throw new HttpError(409, 'Er staat geen nieuwe kluissleutel klaar. Maak eerst een nieuwe aan.');
+    }
+    $fp = KeyVault::vaultCheck(kvKey(), $pending);
+    $old = KeyVault::vaultActive() ? kvKey('kv_old', false) : '';
+    $n = KeyVault::activate($pending, $fp, $old);
+    App::audit('keyvault_activated', $fp . ($old !== '' ? " ($n sloten omgezet)" : ''));
+    App::flash("Sleutelkluis actief met kluissleutel $fp." . ($old !== '' ? " $n beheerderssloten omgezet naar de nieuwe sleutel." : '')
+        . ' Bestaande sleutels krijgen hun beheerdersslot bij de volgende download door de eigenaar.');
+    redirect('/pki#sleutelkluis');
+});
+route('POST', '/pki/keyvault/relink', function () {
+    App::checkCsrf();
+    App::require('admin');
+    $user = post('user');
+    [$done, $broken] = KeyVault::relinkUser(kvKey(), $user);
+    App::audit('keyvault_relinked', "$user: $done gekoppeld, $broken niet te herstellen");
+    App::flash("$done sleutel(s) van $user opnieuw gekoppeld." . ($broken ? " $broken sleutel(s) hadden nog geen beheerdersslot en zijn niet te herstellen." : ''),
+        $broken ? 'warn' : 'ok');
+    redirect('/pki#sleutelkluis');
 });
 function passphrase(bool $confirm = false): string
 {
@@ -671,9 +710,12 @@ route('GET', '/certs', function () {
 route('GET', '/certs/([0-9a-f]+)', function (string $hex) {
     App::require();
     $c = Certs::find($hex) ?? throw new HttpError(404, 'Certificaat niet gevonden');
-    $st = App::$db->prepare('SELECT id, requester FROM requests WHERE serial_hex = ?');
+    $st = App::$db->prepare('SELECT * FROM requests WHERE serial_hex = ?');
     $st->execute([$c['serial_hex']]);
-    App::view('cert', ['c' => $c, 'info' => Crypto::certInfo($c['pem']), 'req' => $st->fetch() ?: null]);
+    $req = $st->fetch() ?: null;
+    $u = App::user();
+    $mode = $req && ($req['requester'] === $u['username'] || App::can('approver')) ? keyMode($req, $u) : '';
+    App::view('cert', ['c' => $c, 'info' => Crypto::certInfo($c['pem']), 'req' => $req, 'keyMode' => $mode]);
 });
 route('GET', '/certs/([0-9a-f]+)/(pem|der|fullchain)', function (string $hex, string $fmt) {
     App::require();
@@ -705,14 +747,35 @@ route('POST', '/certs/download', function () {
     if (count($want) > Bundle::MAX_BULK) {
         throw new HttpError(400, 'Maximaal ' . Bundle::MAX_BULK . ' certificaten per download.');
     }
-    $o = Bundle::options(false);
+    $u = App::user();
+    $o = Bundle::options(!empty($u['uk_pub']));
     $pw = is_string($_POST['pfx_password'] ?? null) ? $_POST['pfx_password'] : '';
+    if ($o['key'] && ($o['pfx'] || $o['keyenc']) && strlen($pw) < 8) {
+        throw new HttpError(400, 'Kies een wachtwoord van minimaal 8 tekens voor de PFX / de versleutelde sleutelbestanden.');
+    }
+    $keys = [];
+    if ($o['key']) {
+        // Alleen eigen sleutels, met het accountwachtwoord (oude aanvragen met hetzelfde downloadwachtwoord gaan ook)
+        $in = implode(',', array_fill(0, count($want), '?'));
+        $st = App::$db->prepare("SELECT id, serial_hex, key_file FROM requests WHERE requester = ? AND status = 'issued'
+            AND key_file IS NOT NULL AND key_file <> '' AND serial_hex IN ($in)");
+        $st->execute([$u['username'], ...array_map(fn($h) => ltrim($h, '0'), array_values($want))]);
+        $files = [];
+        foreach ($st->fetchAll() as $rq) {
+            $files[$rq['serial_hex']] = (string)$rq['key_file'];
+        }
+        if (!$files) {
+            throw new HttpError(400, 'Bij de gekozen certificaten zit geen privésleutel van jou in de sleutelkluis. Zet "Privésleutels" uit.');
+        }
+        $keys = unlockKeys($u, 'owner', $files, '/certs');
+    }
     $byHex = [];
     foreach (Certs::all() as $c) {
         $byHex[$c['serial_hex']] = $c;
     }
-    $files = [];
+    $out = [];
     $used = [];
+    $withKey = [];
     foreach ($want as $hex) {
         $c = $byHex[ltrim($hex, '0')] ?? null;
         if (!$c) {
@@ -723,16 +786,27 @@ route('POST', '/certs/download', function () {
             $dir .= '_' . substr($c['serial_hex'], 0, 8);
         }
         $used[$dir] = true;
-        foreach (Bundle::files(Bundle::safeName($c['cn']), $c['pem'], null, $pw, $o) as $n => $body) {
-            $files["$dir/$n"] = $body;
+        foreach (Bundle::files(Bundle::safeName($c['cn']), $c['pem'], $keys[$c['serial_hex']] ?? null, $pw, $o) as $n => $body) {
+            $out["$dir/$n"] = $body;
+        }
+        if (isset($keys[$c['serial_hex']])) {
+            $withKey[] = $dir;
         }
     }
+    $files = $out;
+    foreach ($keys as &$k) {
+        sodium_memzero($k);
+    }
+    unset($k);
     if (!$files) {
         throw new HttpError(404, 'Geen van de gekozen certificaten gevonden.');
     }
-    App::audit('certs_downloaded', count($used) . ' certificaten: ' . implode(', ', array_keys($used)));
-    $files['LEESMIJ.txt'] = "Rz//PKI - " . count($used) . " certificaten\r\n\r\nEen map per certificaat. Privesleutels zitten hier niet in;\r\n"
-        . "die download je eenmalig per aanvraag in het portal.\r\n";
+    App::audit($withKey ? 'keys_downloaded' : 'certs_downloaded', count($used) . ' certificaten: ' . implode(', ', array_keys($used))
+        . ($withKey ? ' - met sleutel: ' . implode(', ', $withKey) : ''));
+    $files['LEESMIJ.txt'] = "Rz//PKI - " . count($used) . " certificaten\r\n\r\nEen map per certificaat.\r\n"
+        . ($withKey ? "\r\nMet privesleutel (" . count($withKey) . "): " . implode(', ', $withKey) . "\r\n"
+            . "Bewaar deze bestanden veilig. De sleutels blijven versleuteld in de Rz//PKI-sleutelkluis.\r\n"
+            : "Privesleutels zitten hier niet in; zet daarvoor \"Privesleutels\" aan (alleen je eigen certificaten).\r\n");
     header('Cache-Control: no-store');
     App::download(Crypto::zip($files), 'rzpki-certificaten-' . date('Ymd-His') . '.zip', 'application/zip');
 });
@@ -748,6 +822,12 @@ route('POST', '/certs/([0-9a-f]+)/revoke', function (string $hex) {
     }
     App::stepCa()->revoke($c['serial_dec'], $code, REVOKE_REASONS[$code]);
     @unlink(App::$data . '/cache/ica.crl');
+    $st = App::$db->prepare("SELECT * FROM requests WHERE serial_hex = ? AND key_file IS NOT NULL AND key_file <> ''");
+    $st->execute([$c['serial_hex']]);
+    foreach ($st->fetchAll() as $rq) {
+        Requests::deleteKey($rq);
+        App::audit('key_deleted', "#{$rq['id']} (certificaat ingetrokken)");
+    }
     App::audit('cert_revoked', "{$c['cn']} {$c['serial_hex']} " . REVOKE_REASONS[$code]);
     App::flash("Certificaat {$c['cn']} ingetrokken.");
     redirect("/certs/$hex");
@@ -786,20 +866,19 @@ route('POST', '/request', function () {
         if ($kind === 'code') {
             $sans = ['dns' => [], 'ip' => [], 'email' => array_slice($sans['email'], 0, 1)];
         }
-        $pw = $_POST['key_password'] ?? '';
-        if (!is_string($pw) || strlen($pw) < 10) {
-            throw new HttpError(400, 'Kies een downloadwachtwoord van minimaal 10 tekens.');
-        }
-        if ($pw !== ($_POST['key_password2'] ?? '')) {
-            throw new HttpError(400, 'De downloadwachtwoorden komen niet overeen.');
+        if (empty($u['uk_pub'])) {
+            // Nog geen persoonlijk sleutelslot (bijv. alleen met passkey ingelogd): eenmalig het wachtwoord vragen.
+            $pw = is_string($_POST['account_password'] ?? null) ? $_POST['account_password'] : '';
+            if (!password_verify($pw, $u['pwhash'])) {
+                throw new HttpError(400, 'Vul je accountwachtwoord in; daarmee wordt je persoonlijke sleutelslot gemaakt.');
+            }
+            KeyVault::ensureUserKey($u['username'], $pw);
         }
         $key = Crypto::genKey(post('key_type', 'rsa3072'));
         $csr = Crypto::buildCsr($key, $cn, App::setting('org'), $sans);
         openssl_pkey_export($key, $keyPem);
-        // Alleen versleuteld opslaan; het wachtwoord kent alleen de aanvrager.
-        $keyFile = bin2hex(random_bytes(12)) . '.enc';
-        file_put_contents(App::$data . "/keys/$keyFile", Crypto::sealKey($keyPem, $pw));
-        chmod(App::$data . "/keys/$keyFile", 0600);
+        // Alleen versleuteld opslaan (sleutelkluis): eigenaar via het accountwachtwoord, beheerder via de kluissleutel.
+        $keyFile = KeyVault::store($keyPem, $u['username']);
         sodium_memzero($keyPem);
     }
     $id = Requests::create($kind, $csr, $keyFile, $u['username'], 'portal', post('note'));
@@ -823,10 +902,101 @@ function ownRequest(int $id, bool $ownerOnly = false): array
     }
     return $r;
 }
+/** Kluissleutel van de sleutelkluis uit een upload of geplakte tekst. */
+function kvKey(string $field = 'kv_key', bool $required = true): string
+{
+    $k = '';
+    $f = $_FILES[$field . '_file'] ?? null;
+    if ($f && !empty($f['tmp_name']) && is_uploaded_file($f['tmp_name'])) {
+        if ((int)$f['size'] > 8192) {
+            throw new HttpError(400, 'Dit is geen Rz//PKI-kluissleutel (bestand te groot).');
+        }
+        $k = (string)file_get_contents($f['tmp_name']);
+    } elseif (is_string($_POST[$field] ?? null)) {
+        $k = trim($_POST[$field]);
+    }
+    if ($k === '' && !$required) {
+        return '';
+    }
+    if ($k === '') {
+        throw new HttpError(400, 'Kies het kluissleutelbestand (.key) of plak de inhoud.');
+    }
+    if (str_contains($k, '-----BEGIN RZPKI VAULT KEY-----')) {
+        throw new HttpError(400, 'Dit is de root-sleutel, niet de kluissleutel van de sleutelkluis.');
+    }
+    if (!str_contains($k, '-----BEGIN RZPKI KEYVAULT KEY-----')) {
+        throw new HttpError(400, 'Dit is geen Rz//PKI-kluissleutel (verwacht een .key-bestand dat begint met "-----BEGIN RZPKI KEYVAULT KEY-----").');
+    }
+    return $k;
+}
+/**
+ * Hoe mag $u de sleutel van aanvraag $r openen? '' = niet, owner = accountwachtwoord, legacy = downloadwachtwoord
+ * (oude aanvraag), vault = beheerder met de kluissleutel, unlinked = bestaat maar niet aan de eigenaar gekoppeld.
+ * Goedkeurders kunnen sleutels van anderen nooit openen.
+ */
+function keyMode(?array $r, array $u): string
+{
+    if (!$r || empty($r['key_file']) || $r['status'] !== 'issued') {
+        return '';
+    }
+    $s = KeyVault::state((string)$r['key_file']);
+    if (!$s['present']) {
+        return '';
+    }
+    $owner = $r['requester'] === $u['username'];
+    if ($owner && !empty($s['legacy'])) {
+        return 'legacy';
+    }
+    if ($owner && $s['owner_ok']) {
+        return 'owner';
+    }
+    if ($u['role'] === 'admin' && $s['vault']) {
+        return 'vault';
+    }
+    return $owner ? 'unlinked' : '';
+}
+/**
+ * Sleutels ontgrendelen (accountwachtwoord, downloadwachtwoord of kluissleutel). Max. 5 mislukte pogingen per
+ * 15 minuten per gebruiker. Bij een fout: melding en terug naar $back. @return array<int|string, string> [id => PEM]
+ */
+function unlockKeys(array $u, string $mode, array $files, string $back): array
+{
+    $st = App::$db->prepare("SELECT COUNT(*) FROM audit WHERE action = 'key_unlock_failed' AND username = ? AND ts > ?");
+    $st->execute([$u['username'], time() - 900]);
+    if ((int)$st->fetchColumn() >= 5) {
+        App::flash('Te veel mislukte pogingen om een sleutel te openen. Wacht 15 minuten.', 'err');
+        redirect($back);
+    }
+    try {
+        if ($mode === 'vault') {
+            $keys = KeyVault::openWithVault(kvKey(), $files);
+            $why = 'kluissleutel past niet';
+        } else {
+            $pw = is_string($_POST['unlock_password'] ?? null) ? $_POST['unlock_password'] : '';
+            $keys = $pw === '' ? [] : KeyVault::openAsOwner(App::getUser($u['username']), $pw, $files);
+            $why = $mode === 'legacy' ? 'Onjuist downloadwachtwoord.' : 'Onjuist accountwachtwoord.';
+        }
+    } catch (HttpError $e) {
+        $keys = [];
+        $why = $e->getMessage();
+    }
+    if (!$keys) {
+        App::audit('key_unlock_failed', implode(',', array_keys($files)) . " ($mode)");
+        App::flash(($why === 'kluissleutel past niet' ? 'Deze kluissleutel opent de sleutel niet.' : $why) . ' De sleutel is niet geopend.', 'err');
+        redirect($back);
+    }
+    return $keys;
+}
+/** Terug naar een certificaat- of aanvraagpagina (alleen eigen paden). */
+function backTo(string $default): string
+{
+    $b = post('back');
+    return preg_match('#^/(certs/[0-9a-f]+|requests/\d+)$#', $b) ? $b : $default;
+}
 route('GET', '/requests/(\d+)', function (string $id) {
     $r = ownRequest((int)$id);
-    $hasKey = $r['key_file'] && is_file(App::$data . '/keys/' . basename($r['key_file']));
-    App::view('request_detail', ['r' => $r, 'hasKey' => $hasKey,
+    $s = $r['key_file'] ? KeyVault::state((string)$r['key_file']) : ['present' => false];
+    App::view('request_detail', ['r' => $r, 'hasKey' => $s['present'], 'keyState' => $s, 'keyMode' => keyMode($r, App::user()),
         'info' => $r['cert_pem'] ? Crypto::certInfo($r['cert_pem']) : null]);
 });
 route('GET', '/requests/(\d+)/(cert|fullchain)', function (string $id, string $what) {
@@ -839,42 +1009,35 @@ route('GET', '/requests/(\d+)/(cert|fullchain)', function (string $id, string $w
         $name . ($what === 'cert' ? '.pem' : '-fullchain.pem'), 'application/x-pem-file');
 });
 /**
- * Downloaden met schuifjes: certificaat, intermediate, root en eventueel de privésleutel (eenmalig),
- * in PEM, PFX en/of DER. Met sleutel: ontsleutelen met het downloadwachtwoord en daarna van de server wissen.
+ * Downloaden met schuifjes: certificaat, intermediate, root en eventueel de privésleutel, in PEM, PFX en/of DER.
+ * De sleutel wordt alleen in het geheugen ontsleuteld; het versleutelde bestand in de kluis blijft staan.
  */
 route('POST', '/requests/(\d+)/download', function (string $id) {
     App::checkCsrf();
     $r = ownRequest((int)$id);
+    $back = backTo("/requests/$id");
     if ($r['status'] !== 'issued') {
         throw new HttpError(409, 'Dit certificaat is nog niet uitgegeven.');
     }
     $u = App::user();
-    $keyPath = $r['key_file'] ? App::$data . '/keys/' . basename($r['key_file']) : '';
-    $keyAllowed = $keyPath !== '' && is_file($keyPath) && ($r['requester'] === $u['username'] || $u['role'] === 'admin');
-    $o = Bundle::options($keyAllowed);
-    $pwField = $o['key'] ? 'key_password' : 'pfx_password';
-    $pw = is_string($_POST[$pwField] ?? null) ? $_POST[$pwField] : '';
+    $mode = keyMode($r, $u);
+    $o = Bundle::options(in_array($mode, ['owner', 'legacy', 'vault'], true));
+    $pw = is_string($_POST['pfx_password'] ?? null) ? $_POST['pfx_password'] : '';
+    if ($o['key'] && ($o['pfx'] || $o['keyenc']) && strlen($pw) < 8) {
+        App::flash('Kies een wachtwoord van minimaal 8 tekens voor de PFX / het versleutelde sleutelbestand.', 'err');
+        redirect($back);
+    }
     $keyPem = null;
     if ($o['key']) {
-        if (!isset($_POST['confirm_once'])) {
-            App::flash('Bevestig dat je begrijpt dat de sleutel maar één keer te downloaden is.', 'err');
-            redirect("/requests/$id");
-        }
-        $keyPem = Crypto::openKey((string)file_get_contents($keyPath), $pw);
-        if ($keyPem === null) {
-            App::audit('key_download_failed', "#$id onjuist wachtwoord");
-            App::flash('Onjuist downloadwachtwoord. De sleutel is niet gewist; probeer het opnieuw.', 'err');
-            redirect("/requests/$id");
-        }
+        $keyPem = unlockKeys($u, $mode, [(int)$id => (string)$r['key_file']], $back)[(int)$id] ?? null;
     }
     $name = Bundle::safeName($r['cn']);
     $files = Bundle::files($name, $r['cert_pem'], $keyPem, $pw, $o);
     $what = implode(',', array_keys(array_filter($o)));
     if ($keyPem !== null) {
         sodium_memzero($keyPem);
-        Requests::deleteKey($r);
         App::$db->prepare('UPDATE requests SET key_downloaded_at = ? WHERE id = ?')->execute([time(), (int)$id]);
-        App::audit('key_downloaded', "#$id ($what) - sleutel van server gewist");
+        App::audit('key_downloaded', "#$id ($what)" . ($mode === 'vault' ? " via kluissleutel, eigenaar {$r['requester']}" : ''));
     } else {
         App::audit('cert_downloaded', "#$id ($what)");
     }
@@ -886,7 +1049,7 @@ route('POST', '/requests/(\d+)/delete-key', function (string $id) {
     if ($r['key_file']) {
         Requests::deleteKey($r);
         App::audit('key_deleted', "#$id");
-        App::flash('Privésleutel van de server verwijderd.');
+        App::flash('Privésleutel uit de sleutelkluis gewist.');
     }
     redirect("/requests/$id");
 });
@@ -1017,6 +1180,13 @@ route('POST', '/users/([a-z0-9._-]+)', function (string $name) {
             redirect('/users');
         }
         App::$db->prepare('UPDATE users SET pwhash = ? WHERE username = ?')->execute([password_hash(post('password'), PASSWORD_DEFAULT), $name]);
+        // Het oude sleutelslot is met het oude wachtwoord afgesloten: nieuw slot, oude sleutels via de kluis opnieuw koppelen.
+        KeyVault::newUserKey($name, post('password'));
+        $n = KeyVault::stats()['unlinked'][$name] ?? 0;
+        if ($n > 0) {
+            App::flash("Nieuw wachtwoord voor $name. $name kan $n opgeslagen privésleutel(s) pas weer openen nadat je ze op de PKI-pagina "
+                . 'opnieuw koppelt met de kluissleutel (Sleutelkluis → Opnieuw koppelen).', 'warn');
+        }
     }
     if (isset($_POST['mfa_reset']) && Mfa::enabled($name)) {
         Mfa::reset($name);
@@ -1118,6 +1288,11 @@ route('GET', '/api/v1/requests/(\d+)', function (string $id) {
 try {
     App::boot();
     Pki::renewPortalCertIfDue();
+    try {
+        KeyVault::purgeExpired();
+    } catch (\Throwable $e) {
+        error_log('sleutels opruimen: ' . $e->getMessage());
+    }
     if (!$isApi) {
         App::startSession();
     }

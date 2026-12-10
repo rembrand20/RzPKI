@@ -7,7 +7,7 @@
     <option value="<?= $v ?>" <?= $status === $v ? 'selected' : '' ?>><?= $l ?></option><?php endforeach; ?></select></div>
   <div><button>Filter</button></div>
 </form>
-<form method="post" action="/certs/download" data-bulk><?= csrf_field() ?>
+<form method="post" action="/certs/download" data-bulk enctype="multipart/form-data"><?= csrf_field() ?>
 <div class="card tbl"><table>
 <tr><th class="ck"><input type="checkbox" data-check-all title="Alles selecteren"></th><th>Naam</th><th>SAN</th><th>Bron</th><th>Status</th><th>Verloopt</th></tr>
 <?php foreach ($certs as $c): $d = days_left($c['not_after']); ?>
@@ -19,8 +19,8 @@
 </table></div>
 <div class="card bulk" data-bulkbar hidden>
   <h2><span data-count>0</span> geselecteerd · downloaden als ZIP</h2>
-  <?php download_panel('bulk', 'certificaat'); ?>
-  <p class="small mute">Eén map per certificaat. Privésleutels gaan hier niet mee: die download je eenmalig per aanvraag.</p>
+  <?php download_panel('bulk', 'certificaat', empty($user['uk_pub']) ? '' : 'owner'); ?>
+  <p class="small mute">Eén map per certificaat. Privésleutels gaan alleen mee van je eigen certificaten die in de sleutelkluis staan.</p>
   <div class="actions"><button class="primary" data-dl-go>Downloaden als ZIP</button></div>
 </div>
 </form>

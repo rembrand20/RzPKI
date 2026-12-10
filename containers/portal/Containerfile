@@ -1,3 +1,12 @@
+# Bouwen vanuit de map containers/ (zie install.sh):
+#   podman build -f portal/Containerfile -t localhost/rzpki-portal:latest containers
+# Stap 1: rzpki-vault (ML-KEM-1024 + X25519) voor de sleutelkluis van het portal
+FROM docker.io/library/golang:1.24 AS vault
+WORKDIR /src
+COPY root/vault/ .
+RUN CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -ldflags "-s -w" -o /rzpki-vault .
+
+# Stap 2: het portal
 FROM docker.io/library/php:8.3-apache
 RUN apt-get update \
  && apt-get install -y --no-install-recommends gnupg rpm openssl ca-certificates \
@@ -5,11 +14,12 @@ RUN apt-get update \
  && a2enmod ssl headers rewrite \
  && rm -rf /var/lib/apt/lists/* /etc/apache2/sites-enabled/* \
  && sed -i 's/^Listen 80$//; s/^\s*Listen 443$//' /etc/apache2/ports.conf
-COPY php.ini /usr/local/etc/php/conf.d/rzpki.ini
-COPY apache/rzpki.conf /etc/apache2/sites-enabled/rzpki.conf
-COPY app /var/www/rzpki
-COPY entrypoint.sh /usr/local/bin/rzpki-entrypoint
-RUN chmod 755 /usr/local/bin/rzpki-entrypoint && chown -R root:root /var/www/rzpki
+COPY portal/php.ini /usr/local/etc/php/conf.d/rzpki.ini
+COPY portal/apache/rzpki.conf /etc/apache2/sites-enabled/rzpki.conf
+COPY portal/app /var/www/rzpki
+COPY portal/entrypoint.sh /usr/local/bin/rzpki-entrypoint
+COPY --from=vault /rzpki-vault /usr/local/bin/rzpki-vault
+RUN chmod 755 /usr/local/bin/rzpki-entrypoint /usr/local/bin/rzpki-vault && chown -R root:root /var/www/rzpki
 ENV RZPKI_DATA=/var/lib/rzpki
 VOLUME /var/lib/rzpki
 EXPOSE 8080 8443

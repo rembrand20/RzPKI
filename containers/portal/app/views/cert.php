@@ -12,10 +12,15 @@
   <dt>SHA-256</dt><dd class="mono small"><?= e($info['sha256']) ?></dd>
 </dl>
 <h3>Downloaden</h3>
+<?php if ($keyMode !== ''): // met sleutel: via de aanvraag ?>
+<form method="post" action="/requests/<?= (int)$req['id'] ?>/download" enctype="multipart/form-data"><?= csrf_field() ?>
+  <input type="hidden" name="back" value="/certs/<?= e($c['serial_hex']) ?>">
+<?php else: ?>
 <form method="post" action="/certs/<?= e($c['serial_hex']) ?>/download"><?= csrf_field() ?>
-  <?php download_panel('cert', Bundle::safeName($c['cn']), false, $c['cn'] . ' · geldig tot ' . fmt_ts($info['not_after'], false)); ?>
+<?php endif; ?>
+  <?php download_panel('cert', Bundle::safeName($c['cn']), $keyMode, $c['cn'] . ' · geldig tot ' . fmt_ts($info['not_after'], false)); ?>
   <div class="actions"><button class="primary" data-dl-go>Downloaden</button>
-  <?php if ($req): ?><a class="btn" href="/requests/<?= (int)$req['id'] ?>">Aanvraag / sleutel →</a><?php endif; ?></div>
+  <?php if ($req): ?><a class="btn" href="/requests/<?= (int)$req['id'] ?>">Aanvraag →</a><?php endif; ?></div>
 </form></div>
 <?php if ($c['status'] === 'valid' && App::can('approver')): ?>
 <div class="card"><h2>Intrekken</h2>

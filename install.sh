@@ -124,7 +124,7 @@ fi
 
 say "Container-images bouwen en ophalen (duurt een paar minuten)"
 rm -rf /tmp/rzpki-build; cp -r "$REPO/containers" /tmp/rzpki-build && chown -R "$SVC_USER:$SVC_USER" /tmp/rzpki-build
-as_user podman build -q -t localhost/rzpki-portal:latest /tmp/rzpki-build/portal
+as_user podman build -q -f /tmp/rzpki-build/portal/Containerfile -t localhost/rzpki-portal:latest /tmp/rzpki-build
 as_user podman build -q -t localhost/rzpki-root:latest /tmp/rzpki-build/root
 rm -rf /tmp/rzpki-build
 as_user podman pull -q "$MARIADB_IMAGE" "$STEPCA_IMAGE" >/dev/null

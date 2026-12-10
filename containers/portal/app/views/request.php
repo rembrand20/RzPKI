@@ -22,13 +22,14 @@
       </div>
       <label>SAN's <span class="hint">DNS-namen, IP-adressen en/of e-mail, gescheiden door komma of spatie. Web: leeg = CN. Code signing: alleen e-mail (optioneel).</span></label>
       <input type="text" name="sans" placeholder="nas.thuis.example.nl, truenas.thuis.example.nl, 192.168.2.10">
+      <?php if (empty($user['uk_pub'])): ?>
       <div class="row">
-        <div><label>Downloadwachtwoord <span class="hint">min. 10 tekens</span></label><input type="password" name="key_password" minlength="10" autocomplete="new-password"></div>
-        <div><label>Herhaal wachtwoord</label><input type="password" name="key_password2" minlength="10" autocomplete="new-password"></div>
+        <div><label>Je accountwachtwoord <span class="hint">eenmalig nodig om je persoonlijke sleutelslot te maken</span></label><input type="password" name="account_password" autocomplete="current-password"></div><div></div>
       </div>
-      <p class="small mute">De privésleutel wordt direct versleuteld met dit wachtwoord (Argon2id); Rz//PKI bewaart het wachtwoord niet.
-        Na goedkeuring download je sleutel + certificaat <b>één keer</b> als PFX of ZIP (met dit wachtwoord); daarna wordt de sleutel van de server gewist.
-        Ben je het wachtwoord kwijt, dan moet je een nieuwe aanvraag doen.</p>
+      <?php endif; ?>
+      <p class="small mute">De privésleutel gaat direct versleuteld de <b>sleutelkluis</b> in. Jij opent hem met je accountwachtwoord;
+        een beheerder alleen met de aparte kluissleutel (die niet op de server staat). Na goedkeuring download je sleutel + certificaat
+        zo vaak als nodig, los of samen als PEM, PFX of ZIP. De sleutel wordt gewist bij intrekken en 30 dagen na verlopen.</p>
     </div>
     <div class="tab tab-csr">
       <label>CSR (PEM)</label><textarea name="csr" placeholder="-----BEGIN CERTIFICATE REQUEST-----"></textarea>

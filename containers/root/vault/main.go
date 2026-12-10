@@ -24,6 +24,13 @@
 //	open              stdin: privésleutel; ontsleutelt de vault naar RZPKI_CA_DIR
 //	discard           laat een nog niet gecontroleerde nieuwe sleutel vervallen
 //	migrate           kopieert een oude, onversleutelde root uit de vault naar RZPKI_CA_DIR
+//
+// Sleutelkluis van het portal (zelfde cryptografie, eigen sleuteltype; JSON via stdin/stdout):
+//
+//	kv-keygen         nieuw kluis-sleutelpaar; stdout: {key, pub, fingerprint} (niets op schijf)
+//	kv-check          {key, pub}: controleert dat de privésleutel bij de publieke sleutel hoort
+//	kv-seal           {pub, items[]}: versleutelt elk item met de publieke sleutel
+//	kv-open           {key, pub, items[]}: ontsleutelt; null voor items die niet te openen zijn
 package main
 
 import (
@@ -38,6 +45,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -84,6 +92,21 @@ func envOr(k, d string) string {
 }
 
 func vpath(n string) string { return filepath.Join(vaultDir, n) }
+
+// ------------------------------------------------------------------ profielen
+// Hetzelfde sleutelformaat wordt gebruikt voor de root-vault en voor de sleutelkluis van het portal
+// (privésleutels van certificaten). Elk profiel heeft een eigen PEM-type, archief-magic en HKDF-info,
+// zodat een root-sleutel nooit als kluissleutel werkt (of andersom).
+type profile struct {
+	pemType, sealMagic, info, title, lost string
+}
+
+var (
+	rootProf = profile{pemType, vaultMagic, kdfInfo, "root-vault sleutel",
+		"kan de root CA nooit meer worden aangezet."}
+	kvProf = profile{"RZPKI KEYVAULT KEY", "RZS1", "rzpki-keyvault-v1", "sleutelkluis-sleutel (voor de privésleutels van certificaten)",
+		"kan een beheerder de opgeslagen privésleutels niet meer herstellen."}
+)
 
 // ------------------------------------------------------------------ sleutels
 type privKey struct {
@@ -136,30 +159,40 @@ func fingerprint(pub []byte) string {
 	return strings.Join(p, "-")
 }
 
-func encodePriv(k *privKey) string {
+func encodePriv(k *privKey) string { return encodePrivP(rootProf, k) }
+
+func encodePrivP(pr profile, k *privKey) string {
 	raw := append([]byte(keyMagic), k.dk.Bytes()...)
 	raw = append(raw, k.x.Bytes()...)
 	fp := fingerprint(k.pubBytes())
 	var b strings.Builder
-	b.WriteString("# Rz//PKI root-vault sleutel (ML-KEM-1024 + X25519, hybride post-quantum)\n")
+	fmt.Fprintf(&b, "# Rz//PKI %s\n# ML-KEM-1024 + X25519, hybride post-quantum\n", pr.title)
 	fmt.Fprintf(&b, "# Vingerafdruk: %s\n", fp)
 	fmt.Fprintf(&b, "# Aangemaakt:   %s\n", time.Now().UTC().Format(time.RFC3339))
 	b.WriteString("# Bewaar dit bestand op minimaal twee veilige plekken. Zonder deze sleutel\n")
-	b.WriteString("# kan de root CA nooit meer worden aangezet. Rz//PKI bewaart hem niet.\n")
-	b.Write(pem.EncodeToMemory(&pem.Block{Type: pemType, Bytes: raw}))
+	fmt.Fprintf(&b, "# %s Rz//PKI bewaart hem niet.\n", pr.lost)
+	b.Write(pem.EncodeToMemory(&pem.Block{Type: pr.pemType, Bytes: raw}))
 	return b.String()
 }
 
-func parsePriv(text []byte) (*privKey, error) {
+func parsePriv(text []byte) (*privKey, error) { return parsePrivP(rootProf, text) }
+
+func parsePrivP(pr profile, text []byte) (*privKey, error) {
 	// zoek het PEM-blok; commentaarregels ervoor worden overgeslagen
 	rest := text
 	for {
 		var blk *pem.Block
 		blk, rest = pem.Decode(rest)
 		if blk == nil {
-			return nil, errors.New("geen Rz//PKI vault-sleutel gevonden (verwacht '-----BEGIN RZPKI VAULT KEY-----')")
+			if pr.pemType == kvProf.pemType && strings.Contains(string(text), "BEGIN "+rootProf.pemType) {
+				return nil, errors.New("dit is de root-sleutel, niet de sleutel van de sleutelkluis")
+			}
+			if pr.pemType == rootProf.pemType && strings.Contains(string(text), "BEGIN "+kvProf.pemType) {
+				return nil, errors.New("dit is de sleutel van de sleutelkluis, niet de root-sleutel")
+			}
+			return nil, fmt.Errorf("geen Rz//PKI-sleutel gevonden (verwacht '-----BEGIN %s-----')", pr.pemType)
 		}
-		if blk.Type != pemType {
+		if blk.Type != pr.pemType {
 			continue
 		}
 		if len(blk.Bytes) != keyLen || string(blk.Bytes[:4]) != keyMagic {
@@ -186,14 +219,16 @@ func readPrivStdin() (*privKey, error) {
 }
 
 // ------------------------------------------------------------------ versleutelen
-func kek(ssM, ssX, ct, eph, recipX, ek []byte) ([]byte, error) {
+func kek(info string, ssM, ssX, ct, eph, recipX, ek []byte) ([]byte, error) {
 	secret := append(append([]byte{}, ssM...), ssX...)
 	ekHash := sha256.Sum256(ek)
-	info := kdfInfo + string(ct) + string(eph) + string(recipX) + string(ekHash[:])
+	info += string(ct) + string(eph) + string(recipX) + string(ekHash[:])
 	return hkdf.Key(sha256.New, secret, nil, info, 32)
 }
 
-func encrypt(pub *pubKey, plain []byte) ([]byte, error) {
+func encrypt(pub *pubKey, plain []byte) ([]byte, error) { return encryptP(rootProf, pub, plain) }
+
+func encryptP(pr profile, pub *pubKey, plain []byte) ([]byte, error) {
 	ssM, ct := pub.ek.Encapsulate()
 	eph, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
@@ -203,7 +238,7 @@ func encrypt(pub *pubKey, plain []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	key, err := kek(ssM, ssX, ct, eph.PublicKey().Bytes(), pub.x.Bytes(), pub.ek.Bytes())
+	key, err := kek(pr.info, ssM, ssX, ct, eph.PublicKey().Bytes(), pub.x.Bytes(), pub.ek.Bytes())
 	if err != nil {
 		return nil, err
 	}
@@ -211,7 +246,7 @@ func encrypt(pub *pubKey, plain []byte) ([]byte, error) {
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, err
 	}
-	hdr := append([]byte(vaultMagic), ct...)
+	hdr := append([]byte(pr.sealMagic), ct...)
 	hdr = append(hdr, eph.PublicKey().Bytes()...)
 	hdr = append(hdr, nonce...)
 	blk, _ := aes.NewCipher(key)
@@ -219,9 +254,11 @@ func encrypt(pub *pubKey, plain []byte) ([]byte, error) {
 	return gcm.Seal(hdr, nonce, plain, hdr), nil
 }
 
-func decrypt(k *privKey, data []byte) ([]byte, error) {
-	if len(data) < hdrLen+16 || string(data[:4]) != vaultMagic {
-		return nil, errors.New("vault-archief is beschadigd")
+func decrypt(k *privKey, data []byte) ([]byte, error) { return decryptP(rootProf, k, data) }
+
+func decryptP(pr profile, k *privKey, data []byte) ([]byte, error) {
+	if len(data) < hdrLen+16 || string(data[:4]) != pr.sealMagic {
+		return nil, errors.New("versleutelde gegevens zijn beschadigd")
 	}
 	ct := data[4 : 4+ctLen]
 	ephB := data[4+ctLen : 4+ctLen+xLen]
@@ -238,7 +275,7 @@ func decrypt(k *privKey, data []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	key, err := kek(ssM, ssX, ct, ephB, k.x.PublicKey().Bytes(), k.dk.EncapsulationKey().Bytes())
+	key, err := kek(pr.info, ssM, ssX, ct, ephB, k.x.PublicKey().Bytes(), k.dk.EncapsulationKey().Bytes())
 	if err != nil {
 		return nil, err
 	}
@@ -627,13 +664,133 @@ func copyTree(src, dst string) error {
 	})
 }
 
+// ------------------------------------------------------------------ sleutelkluis (portal)
+// Zonder mappen: alles via JSON op stdin/stdout. Het portal bewaart alleen de publieke sleutel.
+type kvInput struct {
+	Key   string   `json:"key"`   // privésleutel (tekst), alleen bij kv-open/kv-check
+	Pub   string   `json:"pub"`   // publieke sleutel (base64)
+	Items []string `json:"items"` // base64
+}
+
+func readKvInput() (kvInput, error) {
+	var in kvInput
+	b, err := io.ReadAll(io.LimitReader(os.Stdin, 64<<20))
+	if err != nil {
+		return in, err
+	}
+	if err := json.Unmarshal(b, &in); err != nil {
+		return in, errors.New("ongeldige invoer")
+	}
+	return in, nil
+}
+
+func kvPub(b64 string) (*pubKey, error) {
+	raw, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil {
+		return nil, errors.New("publieke kluissleutel is beschadigd")
+	}
+	return parsePub(raw)
+}
+
+// kvKey leest de privésleutel en controleert dat hij bij de actieve publieke sleutel hoort.
+func kvKey(in kvInput) (*privKey, error) {
+	k, err := parsePrivP(kvProf, []byte(in.Key))
+	if err != nil {
+		return nil, err
+	}
+	if in.Pub != "" {
+		pub, err := kvPub(in.Pub)
+		if err != nil {
+			return nil, err
+		}
+		if subtle.ConstantTimeCompare(pub.raw, k.pubBytes()) != 1 {
+			return nil, fmt.Errorf("deze kluissleutel (%s) hoort niet bij de actieve sleutelkluis (%s)",
+				fingerprint(k.pubBytes()), fingerprint(pub.raw))
+		}
+	}
+	return k, nil
+}
+
+func cmdKvKeygen() (any, error) {
+	dk, err := mlkem.GenerateKey1024()
+	if err != nil {
+		return nil, err
+	}
+	x, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	k := &privKey{dk: dk, x: x}
+	return map[string]any{"key": encodePrivP(kvProf, k), "pub": base64.StdEncoding.EncodeToString(k.pubBytes()),
+		"fingerprint": fingerprint(k.pubBytes())}, nil
+}
+
+func cmdKvCheck() (any, error) {
+	in, err := readKvInput()
+	if err != nil {
+		return nil, err
+	}
+	k, err := kvKey(in)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"fingerprint": fingerprint(k.pubBytes())}, nil
+}
+
+func cmdKvSeal() (any, error) {
+	in, err := readKvInput()
+	if err != nil {
+		return nil, err
+	}
+	pub, err := kvPub(in.Pub)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, len(in.Items))
+	for i, it := range in.Items {
+		plain, err := base64.StdEncoding.DecodeString(it)
+		if err != nil {
+			return nil, errors.New("ongeldige invoer")
+		}
+		ct, err := encryptP(kvProf, pub, plain)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = base64.StdEncoding.EncodeToString(ct)
+	}
+	return map[string]any{"items": out, "fingerprint": fingerprint(pub.raw)}, nil
+}
+
+func cmdKvOpen() (any, error) {
+	in, err := readKvInput()
+	if err != nil {
+		return nil, err
+	}
+	k, err := kvKey(in)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]any, len(in.Items))
+	for i, it := range in.Items {
+		ct, err := base64.StdEncoding.DecodeString(it)
+		if err != nil {
+			return nil, errors.New("ongeldige invoer")
+		}
+		if plain, err := decryptP(kvProf, k, ct); err == nil {
+			out[i] = base64.StdEncoding.EncodeToString(plain)
+		} // nil = niet te openen met deze sleutel
+	}
+	return map[string]any{"items": out}, nil
+}
+
 func main() {
 	cmds := map[string]func() (any, error){
 		"info": cmdInfo, "keygen": cmdKeygen, "check": cmdCheck, "commit": cmdCommit, "seal": cmdSeal,
 		"verify-archive": cmdVerifyArchive, "open": cmdOpen, "migrate": cmdMigrate, "discard": cmdDiscard,
+		"kv-keygen": cmdKvKeygen, "kv-check": cmdKvCheck, "kv-seal": cmdKvSeal, "kv-open": cmdKvOpen,
 	}
 	if len(os.Args) != 2 || cmds[os.Args[1]] == nil {
-		fmt.Fprintln(os.Stderr, "gebruik: rzpki-vault info|keygen|check|commit|seal|verify-archive|open|migrate|discard")
+		fmt.Fprintln(os.Stderr, "gebruik: rzpki-vault info|keygen|check|commit|seal|verify-archive|open|migrate|discard|kv-keygen|kv-check|kv-seal|kv-open")
 		os.Exit(1)
 	}
 	res, err := cmds[os.Args[1]]()

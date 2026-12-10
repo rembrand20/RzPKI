@@ -4,7 +4,7 @@ declare(strict_types=1);
 namespace RzPKI;
 
 /**
- * Stelt downloads samen: certificaat, intermediate, root en (eenmalig) de privésleutel,
+ * Stelt downloads samen: certificaat, intermediate, root en eventueel de privésleutel (uit de sleutelkluis),
  * in PEM, PFX en/of DER. Eén bestand gaat direct, meerdere gaan in één ZIP.
  */
 final class Bundle
@@ -91,7 +91,7 @@ final class Bundle
             'chain.pem' => 'CA-certificaten (intermediate/root)',
             '.crt.pem' => 'certificaat (PEM)',
             '.key.pem' => 'privesleutel - bewaar veilig (chmod 600)',
-            '.pfx' => 'PKCS#12 voor Windows/IIS (AES-256), wachtwoord = downloadwachtwoord',
+            '.pfx' => 'PKCS#12 voor Windows/IIS (AES-256), wachtwoord = het gekozen PFX-wachtwoord',
             '.cer' => 'certificaat in DER-formaat (macOS, Java, apparaten)',
             '.pem' => 'CA-certificaat (PEM)',
         ];
@@ -110,7 +110,8 @@ final class Bundle
             $t .= str_pad($n, 42) . " $d\r\n";
         }
         if ($withKey) {
-            $t .= "\r\nDe privesleutel staat niet meer op de Rz//PKI-server en is niet opnieuw te downloaden.\r\n";
+            $t .= "\r\nDe privesleutel blijft versleuteld in de Rz//PKI-sleutelkluis en is opnieuw te downloaden.\r\n"
+                . "Bewaar dit bestand veilig en verwijder het als je het niet meer nodig hebt.\r\n";
         }
         return $t;
     }
@@ -137,7 +138,7 @@ final class Bundle
         };
     }
 
-    /** PKCS#8, AES-256-CBC, met het downloadwachtwoord. */
+    /** PKCS#8, AES-256-CBC, met het gekozen wachtwoord. */
     private static function encryptKey(string $keyPem, string $password): string
     {
         $k = openssl_pkey_get_private($keyPem);

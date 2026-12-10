@@ -42,11 +42,6 @@
     poll();
   }
 
-  // Eenmalige download: na het versturen de pagina herladen, zodat de waarschuwing "gedownload" verschijnt
-  document.querySelectorAll('form[data-reload-after-submit]').forEach(function (f) {
-    f.addEventListener('submit', function () { setTimeout(function () { location.reload(); }, 2500); });
-  });
-
   // "Terug"-links (CSP staat geen javascript:-links toe)
   document.querySelectorAll('a[data-back]').forEach(function (a) {
     a.addEventListener('click', function (ev) { if (history.length > 1) { ev.preventDefault(); history.back(); } });
@@ -122,11 +117,19 @@
         kb.hidden = !r.o.key;
         kb.querySelectorAll('input').forEach(function (i) { i.required = r.o.key; });
       }
-      if (pp) { pp.hidden = !(r.o.pfx && !r.o.key); }
+      if (pp) {
+        // Met sleutel: wachtwoord verplicht voor de PFX en/of de versleutelde sleutel
+        var need = r.o.key && (r.o.pfx || r.o.keyenc), pi = pp.querySelector('input'), h = pp.querySelector('[data-pwhint]');
+        pp.hidden = !(r.o.pfx || (r.o.key && r.o.keyenc));
+        pi.required = need && !pp.hidden;
+        pi.minLength = need ? 8 : 0;
+        pp.querySelector('[data-pwlabel]').textContent = r.o.key && r.o.keyenc && !r.o.pfx ? 'Wachtwoord sleutelbestand'
+          : (r.o.key && r.o.keyenc ? 'Wachtwoord PFX en sleutelbestand' : 'PFX-wachtwoord');
+        h.textContent = h.getAttribute(need ? 'data-req' : 'data-opt');
+      }
       if (go) {
         go.disabled = !!r.err || (mode === 'bulk' && !form.querySelector('[data-pick]:checked'));
-        go.textContent = r.o.key ? 'Eenmalig downloaden' : goText;
-        go.className = r.o.key ? 'danger' : 'primary';
+        go.textContent = r.o.key ? goText.replace(/^Downloaden/, 'Downloaden met sleutel') : goText;
       }
       ul.hidden = !r.f.length;
       if (!r.err) try {
@@ -263,6 +266,7 @@
   var textOf = function (id) {
     var el = document.getElementById(id);
     if (!el) { return ''; }
+    if (el.tagName === 'TEXTAREA') { return el.value; }
     var items = el.querySelectorAll('li');
     return items.length ? Array.prototype.map.call(items, function (li) { return li.textContent.trim(); }).join('\n') : el.textContent.replace(/\s+/g, '');
   };
@@ -281,6 +285,16 @@
       a.href = URL.createObjectURL(new Blob([t], { type: 'text/plain' }));
       a.download = b.getAttribute('data-file') || 'herstelcodes.txt';
       document.body.appendChild(a); a.click(); a.remove();
+    });
+  });
+  // Tekst uit een element als bestand opslaan (kluissleutel); de sleutel staat alleen in deze pagina
+  document.querySelectorAll('[data-save-text]').forEach(function (b) {
+    b.addEventListener('click', function () {
+      var a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([document.getElementById(b.getAttribute('data-save-text')).value], { type: 'application/x-pem-file' }));
+      a.download = b.getAttribute('data-file') || 'sleutel.key';
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
     });
   });
   document.querySelectorAll('[data-print]').forEach(function (b) { b.addEventListener('click', function () { window.print(); }); });

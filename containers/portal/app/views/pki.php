@@ -111,3 +111,33 @@ $rootOk = $s['root_installed'] === '1'; $icaOk = $s['ica_installed'] === '1'; ?>
     </div>
   <?php endif; ?>
 </div>
+
+<div class="card" id="sleutelkluis">
+  <h2>3. Sleutelkluis (privésleutels van certificaten)</h2>
+  <p class="small mute">Privésleutels die het portal maakt staan versleuteld in de kluis, elk met een eigen sleutel. De eigenaar opent ze met zijn
+    accountwachtwoord; een beheerder alleen met de aparte kluissleutel (ML-KEM-1024 + X25519), die net als de root-sleutel niet op de server staat.
+    Sleutels worden gewist bij intrekken en 30 dagen na verlopen.</p>
+  <dl class="small">
+    <dt>Kluissleutel</dt><dd><?php if ($s['keyvault_fp'] !== ''): ?><span class="pill p-ok">actief</span> <span class="mono"><?= e($s['keyvault_fp']) ?></span>
+      <?php else: ?><span class="pill p-warn">niet ingesteld</span> — zonder kluissleutel kan niemand bij een sleutel als de eigenaar zijn wachtwoord kwijt is<?php endif; ?></dd>
+    <dt>Sleutels</dt><dd><?= (int)$kv['total'] ?> in de kluis · <?= (int)$kv['vault'] ?> met beheerdersslot
+      <?php if ($kv['legacy']): ?> · <?= (int)$kv['legacy'] ?> oud (downloadwachtwoord, gaat bij de volgende download over)<?php endif; ?></dd>
+  </dl>
+  <?php if ($s['keyvault_fp'] !== '' && $kv['total'] - $kv['legacy'] > $kv['vault']): ?>
+    <p class="small mute"><?= (int)($kv['total'] - $kv['legacy'] - $kv['vault']) ?> sleutel(s) hebben nog geen (actueel) beheerdersslot; dat komt er bij de volgende download door de eigenaar.</p>
+  <?php endif; ?>
+  <div class="actions">
+    <form method="post" action="/pki/keyvault/new"<?= $s['keyvault_fp'] !== '' ? ' data-confirm="Nieuwe kluissleutel maken? De huidige blijft actief tot je de nieuwe hebt gecontroleerd."' : '' ?>><?= csrf_field() ?>
+      <button class="<?= $s['keyvault_fp'] === '' ? 'primary' : '' ?>"><?= $s['keyvault_fp'] === '' ? 'Kluissleutel maken' : 'Nieuwe kluissleutel maken' ?></button></form>
+  </div>
+  <?php if ($kv['unlinked']): ?>
+  <h3>Opnieuw koppelen</h3>
+  <p class="small">Na een wachtwoordreset door een beheerder kan de gebruiker zijn bestaande sleutels niet meer openen. Koppel ze opnieuw met de kluissleutel.</p>
+  <form method="post" action="/pki/keyvault/relink" enctype="multipart/form-data"><?= csrf_field() ?>
+    <div class="row end"><div><label>Gebruiker</label><select name="user">
+      <?php foreach ($kv['unlinked'] as $un => $cnt): ?><option value="<?= e($un) ?>"><?= e($un) ?> (<?= (int)$cnt ?>)</option><?php endforeach; ?></select></div><div></div></div>
+    <?php kv_key_fields(); ?>
+    <div class="actions"><button class="primary">Opnieuw koppelen</button></div>
+  </form>
+  <?php endif; ?>
+</div>

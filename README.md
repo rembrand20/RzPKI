@@ -70,16 +70,23 @@ Bijwerken: `cd /opt/rzpki && sudo git pull && sudo ./install.sh --update`. Je da
 - Een **nieuwe root** krijgt altijd een nieuwe sleutel.
 - De root-**passphrase** blijft daarnaast gewoon bestaan: twee losse factoren.
 
-## Privésleutels uit het portal: eenmalig downloaden
+## Sleutelkluis: privésleutels uit het portal
 
-- Kies je bij een aanvraag **Sleutel door portal laten maken**, dan geef je een wachtwoord op (minimaal 10 tekens).
-- De sleutel staat tot de download alleen versleuteld op de server, met Argon2id + XSalsa20-Poly1305 onder dat wachtwoord.
-- Na goedkeuring download je hem **één keer**:
-  - als **PFX** (AES-256/SHA-256, Windows Server 2019+), met hetzelfde wachtwoord;
-  - of als **PEM-zip**.
-- Met schuifjes kies je **wat** (certificaat, intermediate, root, privésleutel) en **in welk formaat** (PEM, PFX, DER; meerdere tegelijk mag, met PEM los of samengevoegd tot `fullchain.pem`). De lijst "Je krijgt" laat vooraf precies zien welke bestanden je ontvangt; meerdere bestanden komen in één ZIP met een LEESMIJ. Je laatste keuze wordt in de browser onthouden.
-- De sleutel kan als PEM (onversleuteld of PKCS#8-versleuteld met het downloadwachtwoord) en/of in de PFX. Zet in één keer alle formaten aan die je nodig hebt: direct na de download wordt de sleutel van de server gewist. Een tweede download kan niet.
-- Certificaten zonder sleutel download je zo vaak je wilt, ook vanaf de certificaatpagina. In **Certificaten** kun je er meerdere aanvinken: één ZIP met een map per certificaat. Privésleutels gaan daar bewust niet mee (elk heeft een eigen wachtwoord en kan maar één keer).
+Kies je bij een aanvraag **Sleutel laten maken door portal**, dan gaat de privésleutel direct versleuteld de
+**sleutelkluis** in. Je kunt hem daarna zo vaak downloaden als nodig: los, of samen met het certificaat.
+
+- **Per sleutel een eigen sleutel** (XSalsa20-Poly1305). Die zit achter twee sloten:
+  1. **jij**, met je **accountwachtwoord**: een persoonlijk X25519-sleutelpaar, waarvan het geheime deel met Argon2id onder je wachtwoord staat;
+  2. **de beheerder**, met de aparte **kluissleutel** (ML-KEM-1024 + X25519, net als de root). Die staat niet op de server.
+- Bij een download wordt alleen **in het geheugen** ontsleuteld. Het versleutelde bestand blijft ongewijzigd; onversleuteld komt de sleutel nooit op schijf.
+- **Wie**: alleen de aanvrager (met zijn wachtwoord) en een beheerder (met de kluissleutel). Goedkeurders niet. Max. 5 foute pogingen per 15 minuten.
+- **Formaten**: met de schuifjes kies je wat (certificaat, intermediate, root, privésleutel) en hoe (PEM, PFX, DER; PEM los of samengevoegd tot `fullchain.pem`). De sleutel kan als PEM (onversleuteld of PKCS#8) en/of in een PFX (AES-256/SHA-256, Windows Server 2019+). Met sleutel kies je daarvoor een eigen wachtwoord van minimaal 8 tekens.
+- **Meerdere tegelijk**: in **Certificaten** vink je er meerdere aan; met "Privésleutels" aan gaan de sleutels van je eigen certificaten mee (één ZIP, een map per certificaat).
+- **Opruimen**: een sleutel wordt gewist als het certificaat wordt **ingetrokken** en **30 dagen na verlopen**. De aanvrager kan hem ook zelf wissen.
+- **Wachtwoord zelf wijzigen**: je sleutels gaan mee. **Wachtwoord gereset door een beheerder**: de oude sloten werken niet meer; de beheerder koppelt ze op **PKI-beheer → Sleutelkluis** opnieuw met de kluissleutel.
+- **Kluissleutel instellen**: op **PKI-beheer → Sleutelkluis → Kluissleutel maken**. Je krijgt hem één keer te zien en te downloaden, en uploadt hem ter controle. Bewaar hem net als de root-sleutel buiten de server. Bestaande sleutels krijgen hun beheerdersslot bij de volgende download door de eigenaar; bij het vervangen van de kluissleutel zet je met de oude sleutel alles in één keer om.
+- **Bestaande gebruikers** krijgen hun persoonlijke sleutelslot bij de eerstvolgende login met wachtwoord (of bij een nieuwe aanvraag).
+- **Oude aanvragen** (van vóór de sleutelkluis) open je één keer met het downloadwachtwoord; daarna staat de sleutel in de kluis.
 
 ## Portal-certificaat
 
@@ -164,7 +171,7 @@ Het vier-ogenprincipe (niet je eigen aanvraag goedkeuren) zet je aan of uit onde
 - **Root "logisch offline".** De root-container heeft `Network=none`, een read-only rootfs en staat standaard uit. Uit staat de root alleen post-quantum versleuteld op schijf; de vault-sleutel staat niet op de server. De root-sleutel is daarnaast AES-256-versleuteld met jouw passphrase. Terwijl de root **aan** staat, staat hij ontsleuteld in RAM op dezelfde host als het online portal: zet hem dus alleen aan als je hem nodig hebt.
 - **De agent** voert alleen vaste acties uit. Er is geen "voer willekeurig commando uit", en hij is alleen bereikbaar via een socket in de home-map van `rzpki` (0700) die in de portal-container gemount is. De portal-container draait met `SecurityLabelDisable` (SELinux-label uit), zodat hij die host-socket kan gebruiken.
 - **De intermediate-sleutel** staat onversleuteld in het `rzpki-ca`-volume. Zo kan step-ca zonder interactie herstarten.
-- **Privésleutels die het portal maakt** staan tot de eenmalige download alleen versleuteld (met jouw wachtwoord) op het portal-volume, en worden daarna gewist. Wie het veiligst wil werken, gebruikt een eigen CSR of de CLI: dan komt de sleutel nooit op de server.
+- **Privésleutels die het portal maakt** staan alleen versleuteld in de sleutelkluis op het portal-volume (zie hierboven). Wie de server overneemt terwijl jij een sleutel downloadt, kan die sleutel zien: ontsleutelen gebeurt op de server, in het geheugen. Wie het veiligst wil werken, gebruikt een eigen CSR of de CLI: dan komt de sleutel nooit op de server.
 - **API-tokens** worden alleen als SHA-256-hash opgeslagen.
 - **Gebruikerswachtwoorden** worden gehasht met bcrypt/argon2 (PHP `password_hash`).
 
@@ -180,7 +187,7 @@ De agent heeft een ontwikkel-build zonder Podman en systemd: `go build -tags dev
 
 - root installeren (inclusief foute passphrase)
 - vault: sleutel downloaden en controleren, uit- en aanzetten met voortgangsbalk, foute of gemanipuleerde sleutel geweigerd, sleutel vervangen, migratie van een onversleutelde root
-- eenmalige sleuteldownload als PFX en PEM-zip, met en zonder keten
+- sleutelkluis: herhaald downloaden als PFX en PEM-zip, fout wachtwoord, beheerder met kluissleutel, oude aanvraag omzetten, wachtwoord wijzigen/resetten en opnieuw koppelen, wissen bij intrekken
 - intermediate installeren
 - webcertificaat met SAN en PFX
 - code signing
