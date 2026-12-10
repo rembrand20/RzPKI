@@ -144,7 +144,25 @@ final class Crypto
 
     public static function pemToDer(string $pem): string
     {
-        return base64_decode(preg_replace('/-----[A-Z ]+-----|\s/', '', $pem));
+        // Alleen het eerste certificaatblok; tekst ervoor of erna (bijv. "Certificate: Data: ...") negeren.
+        if (!preg_match('/-----BEGIN CERTIFICATE-----(.+?)-----END CERTIFICATE-----/s', $pem, $m)) {
+            throw new \RuntimeException('Geen PEM-certificaat gevonden');
+        }
+        $der = base64_decode(preg_replace('/\s+/', '', $m[1]), true);
+        if ($der === false || $der === '') {
+            throw new \RuntimeException('PEM-certificaat is geen geldige base64');
+        }
+        return $der;
+    }
+
+    /** Alleen de certificaatblokken, zonder tekstweergave eromheen. */
+    public static function cleanPem(string $text): string
+    {
+        $blocks = self::splitPems($text);
+        if (!$blocks) {
+            throw new \RuntimeException('Geen PEM-certificaat gevonden');
+        }
+        return implode('', $blocks);
     }
 
     public static function splitPems(string $text): array

@@ -161,7 +161,7 @@ case "$cmd" in
       -notext -in "$csr" -out "$out" 2>/dev/null || die "Tekenen mislukt"
     openssl verify -CAfile $CRT "$out" >&2
     gen_crl >/dev/null
-    cat "$out"; rm -f "$csr" "$out" ;;
+    openssl x509 -in "$out"; rm -f "$csr" "$out" ;;
   crl)
     [[ -f $KEY ]] || die "Root is nog niet geïnstalleerd"
     load_cfg; read_pass; check_pass; write_cnf; gen_crl ;;

@@ -188,6 +188,34 @@ final class Requests
 /** Installatie en beheer van root en intermediate via de host-agent. */
 final class Pki
 {
+    /** Herstelt PEM/DER-bestanden die met een tekstweergave van het certificaat zijn opgeslagen. */
+    public static function repairPublicPems(): void
+    {
+        $s = App::settings();
+        $fix = [];
+        foreach (['root_pem', 'ica_pem'] as $k) {
+            if ($s[$k] !== '' && !str_starts_with($s[$k], '-----BEGIN CERTIFICATE-----')) {
+                $fix[$k] = Crypto::cleanPem($s[$k]);
+            }
+        }
+        if (!$fix) {
+            return;
+        }
+        App::saveSettings($fix);
+        $root = $fix['root_pem'] ?? $s['root_pem'];
+        $ica = $fix['ica_pem'] ?? $s['ica_pem'];
+        if ($root !== '') {
+            self::writePublic('root.crt.pem', $root);
+            self::writePublic('root.crt', Crypto::pemToDer($root));
+        }
+        if ($ica !== '') {
+            self::writePublic('intermediate.crt.pem', $ica);
+            self::writePublic('intermediate.crt', Crypto::pemToDer($ica));
+            self::writePublic('chain.pem', trim($ica) . "\n" . trim($root) . "\n");
+        }
+        App::audit('public_certs_repaired', implode(',', array_keys($fix)), 'system');
+    }
+
     public static function writePublic(string $name, string $content): void
     {
         $f = App::$data . "/public/$name";
@@ -226,6 +254,7 @@ final class Pki
     {
         $res = App::agent()->call('root/install', self::rootParams($pass));
         $cert = $res['cert'];
+        $cert = Crypto::cleanPem($cert);
         self::writePublic('root.crt.pem', $cert);
         self::writePublic('root.crt', Crypto::pemToDer($cert));
         App::saveSettings(['root_installed' => '1', 'root_pem' => $cert]);
@@ -258,7 +287,7 @@ final class Pki
         $csr = $agent->call('ca/prepare', ['cn' => $s['ica_cn'], 'key_type' => $s['ica_key']])['csr'];
 
         $step('Root CA tijdelijk openen en de intermediate laten tekenen');
-        $ica = $agent->call('root/sign', self::rootParams($pass, $vaultKey) + ['csr' => $csr])['cert'];
+        $ica = Crypto::cleanPem($agent->call('root/sign', self::rootParams($pass, $vaultKey) + ['csr' => $csr])['cert']);
         $crl = $agent->call('root/crl', ['passphrase' => $pass, 'vault_key' => $vaultKey])['crl'];
         self::storeCrl($crl);
 
@@ -268,7 +297,7 @@ final class Pki
         foreach (array_keys(StepCa::PROVISIONERS) as $kind) {
             $jwks[$kind] = $ca->createProvisionerKey($kind);
         }
-        $root = $s['root_pem'];
+        $root = Crypto::cleanPem($s['root_pem']);
         self::writePublic('root.crt.pem', $root);
         self::writePublic('intermediate.crt.pem', $ica);
         self::writePublic('intermediate.crt', Crypto::pemToDer($ica));

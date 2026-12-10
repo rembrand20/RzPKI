@@ -67,6 +67,11 @@ final class App
             // bestaat al
         }
         self::removePlainKeys();
+        try {
+            Pki::repairPublicPems();
+        } catch (\Throwable $e) {
+            error_log('repairPublicPems: ' . $e->getMessage());
+        }
     }
 
     /**
