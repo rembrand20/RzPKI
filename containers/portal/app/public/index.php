@@ -182,7 +182,9 @@ const SETTING_FIELDS = [
 ];
 route('GET', '/settings', function () {
     App::require('admin');
-    App::view('settings', ['fields' => SETTING_FIELDS]);
+    $old = $_SESSION['settings_old'] ?? [];
+    unset($_SESSION['settings_old']);
+    App::view('settings', ['fields' => SETTING_FIELDS, 'old' => $old]);
 });
 route('POST', '/settings', function () {
     App::checkCsrf();
@@ -227,12 +229,20 @@ route('POST', '/settings', function () {
         foreach ($errors as $e) {
             App::flash($e, 'err');
         }
-    } else {
-        App::saveSettings($new);
-        App::audit('settings_saved', json_encode($new));
-        App::flash('Instellingen opgeslagen');
+        App::flash('Er is niets opgeslagen. Je invoer staat nog in het formulier; pas de fout aan en sla opnieuw op.', 'err');
+        $old = [];
+        foreach (SETTING_FIELDS as $k => $_) {
+            if (isset($_POST[$k]) && is_string($_POST[$k])) {
+                $old[$k] = substr($_POST[$k], 0, 300);
+            }
+        }
+        $_SESSION['settings_old'] = $old;
+        redirect('/settings');
     }
-    redirect('/settings');
+    App::saveSettings($new);
+    App::audit('settings_saved', json_encode($new));
+    App::flash('Instellingen opgeslagen');
+    redirect(($_POST['go'] ?? '') === 'pki' ? '/pki' : '/settings');
 });
 route('GET', '/pki', function () {
     App::require('admin');
@@ -275,6 +285,9 @@ route('POST', '/pki/root/install', function () {
     App::require('admin');
     if (App::setting('root_installed') === '1') {
         throw new HttpError(409, 'Root is al geïnstalleerd.');
+    }
+    if (App::setting('fqdn') === App::DEFAULTS['fqdn']) {
+        throw new HttpError(400, 'Vul eerst de instellingen in (de FQDN staat nog op het voorbeeld) en sla ze op.');
     }
     if (!isset($_POST['confirm_settings'])) {
         throw new HttpError(400, 'Bevestig dat de instellingen kloppen.');

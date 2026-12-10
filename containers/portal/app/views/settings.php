@@ -11,16 +11,19 @@ $hints = ['fqdn' => 'Maak in AdGuard een DNS-rewrite naar deze server. Wordt de 
 ?>
 <h1>Instellingen</h1>
 <p class="mute">Deze instellingen worden gebruikt bij het installeren van de root en intermediate. Velden met 🔒 liggen vast na installatie.</p>
-<form method="post" action="/settings"><?= csrf_field() ?>
+<?php if ($s['root_installed'] !== '1' && $s['fqdn'] === App::DEFAULTS['fqdn']): ?>
+<div class="flash warn">De instellingen staan nog op de standaardwaarden. Vul ze in en klik op <b>Opslaan</b> vóór je de root installeert.</div>
+<?php endif; ?>
+<form method="post" action="/settings" data-dirty-warn><?= csrf_field() ?>
 <?php foreach ($groups as $g => $keys): ?>
 <div class="card"><h2><?= e($g) ?></h2><div class="row">
-<?php foreach ($keys as $k): [$label, $lock] = $fields[$k]; $locked = $lockedFor($lock); ?>
+<?php foreach ($keys as $k): [$label, $lock] = $fields[$k]; $locked = $lockedFor($lock); $val = $locked ? $s[$k] : ($old[$k] ?? $s[$k]); ?>
   <div><label><?= e($label) ?><?= $locked ? ' 🔒' : '' ?></label>
   <?php if (isset($opts[$k])): ?>
-    <select name="<?= $k ?>" <?= $locked ? 'disabled' : '' ?>><?php foreach ($opts[$k] as $v => $l): ?><option value="<?= $v ?>" <?= $s[$k] === $v ? 'selected' : '' ?>><?= $l ?></option><?php endforeach; ?></select>
+    <select name="<?= $k ?>" <?= $locked ? 'disabled' : '' ?>><?php foreach ($opts[$k] as $v => $l): ?><option value="<?= $v ?>" <?= $val === $v ? 'selected' : '' ?>><?= $l ?></option><?php endforeach; ?></select>
     <?php if ($locked): ?><input type="hidden" name="<?= $k ?>" value="<?= e($s[$k]) ?>"><?php endif; ?>
   <?php else: ?>
-    <input type="text" name="<?= $k ?>" value="<?= e($s[$k]) ?>" <?= $locked ? 'readonly' : '' ?>>
+    <input type="text" name="<?= $k ?>" value="<?= e($val) ?>" <?= $locked ? 'readonly' : '' ?>>
   <?php endif; ?>
   <?php if (isset($hints[$k])): ?><div class="hint"><?= e($hints[$k]) ?></div><?php endif; ?></div>
 <?php endforeach; ?>
@@ -29,5 +32,5 @@ $hints = ['fqdn' => 'Maak in AdGuard een DNS-rewrite naar deze server. Wordt de 
 <div class="card"><h2>Goedkeuring</h2>
   <label class="check"><input type="checkbox" name="allow_self_approve" <?= $s['allow_self_approve'] === '1' ? 'checked' : '' ?>> Goedkeurders mogen hun eigen aanvragen goedkeuren (uit = vier-ogenprincipe)</label>
 </div>
-<div class="actions"><button class="primary">Opslaan</button> <a class="btn" href="/pki">Naar PKI-installatie →</a></div>
+<div class="actions"><button class="primary">Opslaan</button> <button name="go" value="pki">Opslaan en naar PKI-installatie →</button></div>
 </form>

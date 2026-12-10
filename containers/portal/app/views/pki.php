@@ -20,6 +20,9 @@ $rootOk = $s['root_installed'] === '1'; $icaOk = $s['ica_installed'] === '1'; ?>
     <dl class="small"><dt>Naam</dt><dd><?= e("CN={$s['root_cn']}, O={$s['org']}, C={$s['country']}") ?></dd>
       <dt>Sleutel / geldigheid</dt><dd><?= e($s['root_key']) ?> · <?= (int)$s['root_days'] ?> dagen</dd>
       <dt>Publicatie</dt><dd>http://<?= e($s['fqdn']) ?>/ca/root.crt · /crl/root.crl</dd></dl>
+    <?php if ($s['fqdn'] === App::DEFAULTS['fqdn']): ?>
+    <div class="flash warn">De FQDN staat nog op het voorbeeld <b><?= e($s['fqdn']) ?></b>. Vul eerst de <a href="/settings">instellingen</a> in en sla ze op.</div>
+    <?php else: ?>
     <form method="post" action="/pki/root/install"><?= csrf_field() ?>
       <div class="row">
         <div><label>Root-passphrase <span class="hint">min. 12 tekens — wordt nergens opgeslagen</span></label><input type="password" name="passphrase" minlength="12" required autocomplete="new-password"></div>
@@ -28,6 +31,7 @@ $rootOk = $s['root_installed'] === '1'; $icaOk = $s['ica_installed'] === '1'; ?>
       <label class="check"><input type="checkbox" name="confirm_settings" required> De <a href="/settings">instellingen</a> kloppen; naam, domein en sleuteltype liggen hierna vast.</label>
       <div class="actions"><button class="primary">Root CA installeren</button></div>
     </form>
+    <?php endif; ?>
   <?php else: ?>
     <?php $vi = $root['vault'] ?? []; $running = !empty($root['running']); $open = $running && !empty($vi['plain']);
       $needsVerify = !empty($vi['pending']) || ($open && empty($vi['fingerprint'])); ?>

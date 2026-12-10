@@ -52,6 +52,15 @@
     a.addEventListener('click', function (ev) { if (history.length > 1) { ev.preventDefault(); history.back(); } });
   });
 
+  // Waarschuwen als je de instellingen verlaat zonder op te slaan
+  document.querySelectorAll('form[data-dirty-warn]').forEach(function (f) {
+    var dirty = false;
+    f.addEventListener('input', function () { dirty = true; });
+    f.addEventListener('change', function () { dirty = true; });
+    f.addEventListener('submit', function () { dirty = false; });
+    window.addEventListener('beforeunload', function (ev) { if (dirty) { ev.preventDefault(); ev.returnValue = ''; } });
+  });
+
   // Bevestiging voor ingrijpende acties
   document.querySelectorAll('form[data-confirm]').forEach(function (f) {
     f.addEventListener('submit', function (ev) { if (!confirm(f.getAttribute('data-confirm'))) { ev.preventDefault(); } });
