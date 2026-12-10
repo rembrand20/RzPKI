@@ -42,7 +42,17 @@ var (
 	createCAVolume = func() { _, _ = run("", "podman", "volume", "create", "--ignore", "rzpki-ca") }
 
 	containerLogs = func(name string, lines int) (string, error) {
-		return run("", "podman", "logs", "--tail", strconv.Itoa(lines), name)
+		out, err := run("", "podman", "logs", "--tail", strconv.Itoa(lines), name)
+		if err == nil && strings.TrimSpace(out) != "" {
+			return out, nil
+		}
+		// Quadlet-containers draaien met --rm: na een crash is de container weg,
+		// maar de uitvoer staat nog in de journal van de unit.
+		jout, jerr := run("", "journalctl", "--user", "-u", name+".service", "-n", strconv.Itoa(lines), "--no-pager", "-o", "cat")
+		if jerr == nil && strings.TrimSpace(jout) != "" {
+			return jout, nil
+		}
+		return out, err
 	}
 
 	portalReloadCmd = func() error {

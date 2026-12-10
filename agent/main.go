@@ -121,6 +121,8 @@ ContainerName=rzpki-ca
 Network=%s
 PublishPort=%s:9000
 Volume=rzpki-ca:/home/step:Z
+# Het image start standaard met --password-file; onze intermediate-sleutel heeft geen wachtwoord.
+Exec=/usr/local/bin/step-ca /home/step/config/ca.json
 NoNewPrivileges=true
 HealthCmd=step ca health --ca-url https://localhost:9000 --root /home/step/certs/root_ca.crt
 HealthInterval=60s
@@ -241,6 +243,8 @@ func caInstall(p caParams) (any, error) {
 	}
 	if err := waitHealth(root, 90*time.Second); err != nil {
 		logs, _ := containerLogs("rzpki-ca", 30)
+		// Niet blijven herstarten; zo kan de installatie meteen opnieuw.
+		_ = unitCtl("stop", "rzpki-ca.service")
 		return nil, fail("step-ca start niet: %v\n%s", err, logs)
 	}
 	return map[string]any{"ok": true}, nil
