@@ -53,6 +53,9 @@ install -d -o "$SVC_USER" -g "$SVC_USER" -m 700 "$CFG" "$HOME_SVC/.config/contai
   "$HOME_SVC/.local/share/rzpki/state"
 install -d -o "$SVC_USER" -g "$SVC_USER" -m 755 "$HOME_SVC/.local/share/rzpki/run" \
   "$HOME_SVC/.local/share/rzpki/downloads" "$CFG/db-init"
+# install -d maakt tussenliggende mappen als root aan; rootless Podman weigert die.
+chown "$SVC_USER:$SVC_USER" "$HOME_SVC/.config" "$HOME_SVC/.config/containers" "$HOME_SVC/.config/systemd" \
+  "$HOME_SVC/.local" "$HOME_SVC/.local/share"
 
 if [[ ! -f "$CFG/db.env" ]]; then
   say "Wachtwoorden en configuratie genereren"
