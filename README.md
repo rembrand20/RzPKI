@@ -114,8 +114,29 @@ intermediate worden geweigerd. Passkeys werken alleen via de FQDN.
 | Manier | Voor | Goedkeuring |
 |---|---|---|
 | **ACME** `https://<fqdn>:9000/acme/acme/directory` | certbot, acme.sh, Proxmox, Caddy, Traefik | automatisch (http-01, dns-01, tls-alpn-01) |
-| **Portal** → Aanvragen | web (SAN), client, code signing; sleutel door portal of eigen CSR | via **Pending** |
-| **`rzpki` CLI / API** | servers (Linux/Windows), scripts | via Pending, of automatisch met een *auto-approve* token (alleen beheerder) |
+| **Portal** → Aanvragen | kies een **template**; sleutel door portal of eigen CSR | via **Pending**, of automatisch als het template dat zegt |
+| **`rzpki` CLI / API** | servers (Linux/Windows), scripts; `--template` | via Pending, automatisch volgens het template, of met een *auto-approve* token (alleen beheerder) |
+
+### Certificaattemplates
+
+Elk certificaat komt uit een **template** (Beheer → **Templates**). Je kunt ze aanmaken, aanpassen, kopiëren en uitzetten.
+Zes starttemplates staan klaar: **Webserver**, **Machine**, **Gebruiker / client**, **Code signing**, **E-mail (S/MIME)**
+en **Home Assistant / IoT**.
+
+Een template bepaalt:
+
+- **wie** het mag gebruiken: per rol, met uitzonderingen per gebruiker (ook toestaan / uitsluiten), en of het **automatisch** wordt uitgegeven;
+- **geldigheid**: standaard en maximum in dagen (de aanvrager mag korter kiezen), en wanneer het dashboard waarschuwt;
+- **doel** (Extended Key Usage): server, client, code signing, S/MIME, tijdstempel. Key Usage gaat automatisch goed;
+- **naam en SAN's**: welke SAN-typen mogen of verplicht zijn, CN automatisch als SAN, wildcards, een **domeinbeperking** (aan/uit) en vaste onderwerpvelden (O, OU, C, L, ST);
+- **sleutel**: toegestane sleuteltypen en standaard, wie de sleutel maakt (portal, eigen CSR of allebei) en **exporteerbaar**: in de sleutelkluis (herhaald te downloaden), **eenmalig** (daarna van de server gewist) of **niet op de server** (alleen eigen CSR/CLI);
+- **Windows niet-exporteerbaar**: het portal toont bij de download het `Import-PfxCertificate`-commando zonder `-Exportable`; de CLI maakt de sleutel met `certreq` als niet-exporteerbaar;
+- **AIA** (standaard aan): het adres van de intermediate in het certificaat, zodat Windows, macOS en browsers hem zelf ophalen als een server hem niet meestuurt;
+- de **standaardstand van de downloadschuifjes**.
+
+Wijzigingen gelden voor nieuwe aanvragen. Na een update werkt het portal de CA eenmalig bij (één extra provisioner;
+step-ca herstart een paar seconden). Dat gebeurt automatisch bij de eerste goedkeuring, of via **Templates → Nu bijwerken**.
+Lukt het niet, dan zet de agent de oude configuratie terug. ACME gebruikt geen template maar de ACME-geldigheid uit Instellingen.
 
 ### CLI
 
@@ -125,22 +146,23 @@ Je downloadt de CLI in het portal onder **ACME & CLI → Downloads**. Maak een A
 # Linux
 sudo rzpki config --server https://pki.thuis.example.nl --token rzp_...   # bevestigt de root-fingerprint
 sudo rzpki trust
-sudo rzpki request --type web --cn nas.thuis.example.nl --san nas.thuis.example.nl,192.168.2.10 --out /etc/ssl/nas --wait
+sudo rzpki templates                                                     # welke templates mag ik gebruiken
+sudo rzpki request --template web --cn nas.thuis.example.nl --san nas.thuis.example.nl,192.168.2.10 --out /etc/ssl/nas --wait
 ```
 
 ```powershell
 # Windows (PowerShell als administrator) — sleutel komt direct in Cert:\LocalMachine\My
 rzpki.exe config --server https://pki.thuis.example.nl --token rzp_...
 rzpki.exe trust
-rzpki.exe request --type web --cn iis01.thuis.example.nl --store --wait
-rzpki.exe request --type code --cn "Rehman Code Signing" --san rehman@example.nl --store --user --wait
+rzpki.exe request --template machine --cn iis01.thuis.example.nl --store --wait
+rzpki.exe request --template code --cn "Rehman Code Signing" --san rehman@example.nl --store --user --wait
 ```
 
 Exitcodes: `0` = uitgegeven, `2` = nog pending (later ophalen met `rzpki fetch <id>`), `1` = fout.
 
 ### Code signing (PowerShell)
 
-Je vraagt dit aan als type *Code signing* (portal of CLI). Daarna:
+Je vraagt dit aan met het template *Code signing* (portal of CLI). Daarna:
 
 ```powershell
 $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Select-Object -First 1

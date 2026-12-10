@@ -17,6 +17,10 @@ final class StepCa
         'client' => ['name' => 'portal-client', 'label' => 'Client (mTLS/VPN)',     'tpl' => 'client.tpl'],
         'code'   => ['name' => 'portal-code',   'label' => 'Code signing',          'tpl' => 'code.tpl'],
     ];
+    /** Eén provisioner voor alle certificaattemplates (eigenschappen komen uit het token). */
+    public const TPL = ['name' => 'portal-templates', 'tpl' => 'tpl.tpl'];
+    /** Versie van ca.json/templates; hoger = het portal werkt de CA bij (Pki::ensureCaConfig). */
+    public const CONFIG_V = 2;
 
     public function __construct(
         private string $url,          // https://rzpki-ca:9000
@@ -57,6 +61,12 @@ final class StepCa
         return ['use' => 'sig', 'kty' => 'EC', 'kid' => $kid, 'crv' => 'P-256', 'alg' => 'ES256', 'x' => $x, 'y' => $y];
     }
 
+    /** Publieke JWK van een bestaande provisioner-sleutel (of null). */
+    public function publicJwkFor(string $kind): ?array
+    {
+        return is_file($this->keyDir . "/$kind.key") ? self::publicJwk($this->loadKey($kind)) : null;
+    }
+
     private function loadKey(string $kind)
     {
         $pem = @file_get_contents($this->keyDir . "/$kind.key");
@@ -84,14 +94,14 @@ final class StepCa
         return $out;
     }
 
-    public function token(string $kind, string $subject, array $sans, string $path): string
+    public function token(string $kind, string $subject, array $sans, string $path, array $extra = []): string
     {
         $key = $this->loadKey($kind);
         $jwk = self::publicJwk($key);
         $now = time();
         $hdr = ['alg' => 'ES256', 'kid' => $jwk['kid'], 'typ' => 'JWT'];
-        $claims = [
-            'iss' => self::PROVISIONERS[$kind]['name'],
+        $claims = $extra + [
+            'iss' => $kind === 'tpl' ? self::TPL['name'] : self::PROVISIONERS[$kind]['name'],
             'sub' => $subject,
             'aud' => rtrim($this->url, '/') . $path,
             'iat' => $now, 'nbf' => $now - 30, 'exp' => $now + 300,
@@ -147,6 +157,17 @@ final class StepCa
         return ['crt' => $j['crt'] ?? '', 'chain' => $j['certChain'] ?? [$j['crt'] ?? '', $j['ca'] ?? '']];
     }
 
+    /**
+     * Teken een CSR volgens een certificaattemplate: $cert (onderwerp, keyUsage, extKeyUsage, aia) gaat in het
+     * token en het step-ca-template neemt het over.
+     */
+    public function signTemplate(string $csrPem, string $subject, array $sans, array $cert, int $days): array
+    {
+        $token = $this->token('tpl', $subject, $sans, '/1.0/sign', ['rzpki' => $cert]);
+        $j = $this->call('/1.0/sign', ['csr' => $csrPem, 'ott' => $token, 'notAfter' => ($days * 24) . 'h']);
+        return ['crt' => $j['crt'] ?? '', 'chain' => $j['certChain'] ?? [$j['crt'] ?? '', $j['ca'] ?? '']];
+    }
+
     /** Passieve intrekking. $serialDec = decimaal serienummer (zoals step-ca het opslaat). */
     public function revoke(string $serialDec, int $reasonCode, string $reason): void
     {
@@ -176,7 +197,22 @@ final class StepCa
   "crlDistributionPoints": $crl
 }
 TPL;
+        // Templates: SAN's uit de CSR (step-ca controleert ze tegen het token), isCA vast uit, CRL altijd;
+        // onderwerp, (extended) key usage en AIA komen van het portal (gecontroleerd tegen het template).
+        $tpl = <<<TPL
+{{- \$c := .Token.rzpki }}
+{
+  "subject": {{ toJson \$c.subject }},
+  $csrSans,
+  "keyUsage": {{ toJson \$c.keyUsage }},
+  "extKeyUsage": {{ toJson \$c.extKeyUsage }},
+  "basicConstraints": {"isCA": false},
+  "crlDistributionPoints": $crl{{ if \$c.aia }},
+  "issuingCertificateURL": {{ toJson \$c.aia }}{{ end }}
+}
+TPL;
         return [
+            'tpl.tpl'    => $tpl,
             'web.tpl'    => $tls('["serverAuth", "clientAuth"]', $csrSans),
             'acme.tpl'   => $tls('["serverAuth", "clientAuth"]', '"sans": {{ toJson .SANs }}'),
             'client.tpl' => $tls('["clientAuth"]', $csrSans),
@@ -215,6 +251,15 @@ TPL,
                 'type' => 'JWK', 'name' => $p['name'], 'key' => $jwks[$kind],
                 'claims' => $claims($days[$kind]) + ['disableRenewal' => false],
                 'options' => ['x509' => ['templateFile' => '/home/step/templates/' . $p['tpl']]],
+            ];
+        }
+        if (isset($jwks['tpl'])) {
+            // Geldigheid per template; het portal bewaakt het maximum (nooit langer dan de intermediate).
+            $prov[] = [
+                'type' => 'JWK', 'name' => self::TPL['name'], 'key' => $jwks['tpl'],
+                'claims' => ['minTLSCertDuration' => '1h', 'maxTLSCertDuration' => $dur(max(1, (int)$s['ica_days'])),
+                    'defaultTLSCertDuration' => $dur(min(365, max(1, (int)$s['ica_days']))), 'disableRenewal' => false],
+                'options' => ['x509' => ['templateFile' => '/home/step/templates/' . self::TPL['tpl']]],
             ];
         }
         return [

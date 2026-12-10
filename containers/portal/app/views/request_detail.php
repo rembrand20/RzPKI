@@ -1,7 +1,7 @@
 <?php namespace RzPKI; $title = "Aanvraag #{$r['id']}"; $own = $r['requester'] === $user['username'] || $user['role'] === 'admin'; ?>
 <h1>Aanvraag #<?= (int)$r['id'] ?> <?= status_pill($r['status']) ?></h1>
 <div class="card"><dl>
-  <dt>Type</dt><dd><?= kind_label($r['kind']) ?></dd>
+  <dt>Template</dt><dd><?= $tpl ? e($tpl['name']) : e(kind_label($r['kind'])) ?><?php if (!empty($r['days'])): ?> · <?= (int)$r['days'] ?> dagen<?php endif; ?></dd>
   <dt>Common Name</dt><dd><?= e($r['cn']) ?></dd>
   <dt>SAN</dt><dd><?= san_list($r['sans']) ?: '—' ?></dd>
   <dt>Aanvrager</dt><dd><?= e($r['requester']) ?> via <?= $r['source'] === 'api' ? 'CLI/API' : 'portal' ?> op <?= fmt_ts((int)$r['created_at']) ?></dd>
@@ -32,7 +32,7 @@
   <dt>Geldig tot</dt><dd><?= fmt_ts($info['not_after']) ?></dd><dt>Gebruik</dt><dd><?= e($info['eku']) ?></dd></dl>
   <h3>Downloaden</h3>
   <form method="post" action="/requests/<?= (int)$r['id'] ?>/download" enctype="multipart/form-data"><?= csrf_field() ?>
-    <?php download_panel('request', Bundle::safeName($r['cn']), $keyMode, $r['cn'] . ' · geldig tot ' . fmt_ts($info['not_after'], false)); ?>
+    <?php download_panel('request', Bundle::safeName($r['cn']), $keyMode, $r['cn'] . ' · geldig tot ' . fmt_ts($info['not_after'], false), $tpl); ?>
     <div class="actions"><button class="primary" data-dl-go>Downloaden</button></div>
   </form>
   <?php if ($hasKey && $own): ?>
@@ -40,7 +40,18 @@
     <button class="sm danger">Sleutel uit de kluis wissen</button> <span class="small mute">Bijv. als de sleutel alleen nog op de server zelf hoort te staan.
     Bij intrekken en 30 dagen na verlopen gebeurt dit automatisch.</span></form>
   <?php endif; ?>
-  <?php if ($r['kind'] === 'code'): ?>
+  <?php if ($tpl && $tpl['win_noexport'] && $keyMode !== ''): $pfx = Bundle::safeName($r['cn']) . '.pfx'; ?>
+  <h3>In Windows importeren (niet-exporteerbaar)</h3>
+  <p class="small">Dit template wil dat de sleutel in Windows <b>niet-exporteerbaar</b> wordt geïmporteerd. Download de PFX (met intermediate) en
+    importeer hem zo, in een PowerShell als administrator. Zonder <span class="mono">-Exportable</span> kan niemand de sleutel er later nog uithalen.</p>
+<pre># computer (servers, 802.1X, RDP)
+Import-PfxCertificate -FilePath .\<?= e($pfx) ?> -CertStoreLocation Cert:\LocalMachine\My -Password (Read-Host -AsSecureString "PFX-wachtwoord")
+# of voor de huidige gebruiker
+Import-PfxCertificate -FilePath .\<?= e($pfx) ?> -CertStoreLocation Cert:\CurrentUser\My -Password (Read-Host -AsSecureString "PFX-wachtwoord")
+# alternatief: certutil -importpfx .\<?= e($pfx) ?> NoExport</pre>
+  <p class="small mute">Verwijder de PFX daarna. Dubbelklikken op de PFX kan ook: laat dan "Deze sleutel als exporteerbaar markeren" uit.</p>
+  <?php endif; ?>
+  <?php if ($tpl ? in_array('codeSigning', $tpl['eku'], true) : $r['kind'] === 'code'): ?>
   <h3>PowerShell-scripts ondertekenen</h3>
 <pre>Import-PfxCertificate -FilePath .\codesign.pfx -CertStoreLocation Cert:\CurrentUser\My -Password (Read-Host -AsSecureString)
 $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Where-Object Subject -like "*<?= e($r['cn']) ?>*"

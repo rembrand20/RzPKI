@@ -14,7 +14,7 @@
 <tr><td class="ck"><input type="checkbox" name="serials[]" value="<?= e($c['serial_hex']) ?>" data-pick></td><td><a href="/certs/<?= e($c['serial_hex']) ?>"><?= e($c['cn']) ?></a><div class="small mono mute"><?= e($c['serial_hex']) ?></div></td>
 <td class="small"><?= e($c['san']) ?></td><td class="small"><?= e($c['provisioner']) ?></td>
 <td><?= status_pill($c['status']) ?></td>
-<td class="small"><?= fmt_ts($c['not_after'], false) ?><?php if ($c['status'] === 'valid' && $d <= 30): ?> <span class="pill p-warn"><?= $d ?> d</span><?php endif; ?></td></tr>
+<td class="small"><?= fmt_ts($c['not_after'], false) ?><?php if ($c['status'] === 'valid' && $d <= ($warn[$c['serial_hex']] ?? 30)): ?> <span class="pill p-warn"><?= $d ?> d</span><?php endif; ?></td></tr>
 <?php endforeach; if (!$certs): ?><tr><td colspan="6" class="mute">Geen certificaten gevonden</td></tr><?php endif; ?>
 </table></div>
 <div class="card bulk" data-bulkbar hidden>

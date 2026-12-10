@@ -169,7 +169,7 @@ chmod 600 /home/step/secrets/intermediate_ca_key; cat /home/step/certs/intermedi
 	return map[string]any{"csr": out}, nil
 }
 
-var tplNames = map[string]bool{"web.tpl": true, "acme.tpl": true, "client.tpl": true, "code.tpl": true}
+var tplNames = map[string]bool{"web.tpl": true, "acme.tpl": true, "client.tpl": true, "code.tpl": true, "tpl.tpl": true}
 
 func caInstall(p caParams) (any, error) {
 	root, err := parseCert(p.RootPEM)
@@ -248,6 +248,68 @@ func caInstall(p caParams) (any, error) {
 		return nil, fail("step-ca start niet: %v\n%s", err, logs)
 	}
 	return map[string]any{"ok": true}, nil
+}
+
+// caConfigure werkt ca.json en de templates van een geïnstalleerde CA bij (bijv. nieuwe provisioners) en herstart
+// step-ca. Start hij niet, dan worden de oude bestanden teruggezet. Sleutels en certificaten blijven onaangeroerd.
+func caConfigure(p caParams) (any, error) {
+	if containerState("rzpki-ca") == "absent" {
+		return nil, fail("de intermediate CA is nog niet geïnstalleerd")
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal(p.CAJson, &cfg); err != nil {
+		return nil, fail("ca.json ongeldig: %v", err)
+	}
+	if dbPassword == "" {
+		return nil, fail("STEPCA_DB_PASSWORD ontbreekt in agent.env")
+	}
+	for n := range p.Templates {
+		if !tplNames[n] {
+			return nil, fail("onbekend template %s", n)
+		}
+	}
+	rootPEM, err := stepRun("", "cat /home/step/certs/root_ca.crt")
+	if err != nil {
+		return nil, fail("root-certificaat van de CA niet gevonden")
+	}
+	root, err := parseCert(rootPEM)
+	if err != nil {
+		return nil, fail("root: %v", err)
+	}
+	files := map[string]string{"/home/step/config/ca.json": strings.ReplaceAll(string(p.CAJson), "${STEPCA_DB_PASSWORD}", dbPassword)}
+	for n, c := range p.Templates {
+		files["/home/step/templates/"+n] = c
+	}
+	old := map[string]string{}
+	for path := range files {
+		if c, err := stepRun("", "cat '"+path+"' 2>/dev/null || true"); err == nil {
+			old[path] = c
+		}
+	}
+	write := func(m map[string]string) error {
+		for path, content := range m {
+			if _, err := stepRun(content, "cat > '"+path+"'"); err != nil {
+				return err
+			}
+		}
+		_, err := stepRun("", "chmod 600 /home/step/config/ca.json")
+		return err
+	}
+	if err := write(files); err != nil {
+		return nil, err
+	}
+	if err := unitCtl("restart", "rzpki-ca.service"); err == nil {
+		if err = waitHealth(root, 90*time.Second); err == nil {
+			return map[string]any{"ok": true}, nil
+		}
+	}
+	logs, _ := containerLogs("rzpki-ca", 30)
+	if old["/home/step/config/ca.json"] != "" {
+		_ = write(old)
+		_ = unitCtl("restart", "rzpki-ca.service")
+		_ = waitHealth(root, 60*time.Second)
+	}
+	return nil, fail("step-ca start niet met de nieuwe configuratie; de oude is teruggezet.\n%s", logs)
 }
 
 func publicKeyEqual(a, b any) bool {
@@ -405,6 +467,11 @@ func handle(w http.ResponseWriter, r *http.Request) {
 		var c caParams
 		if err = decode(&c); err == nil {
 			res, err = caInstall(c)
+		}
+	case path == "ca/configure":
+		var c caParams
+		if err = decode(&c); err == nil {
+			res, err = caConfigure(c)
 		}
 	case strings.HasPrefix(path, "control/"):
 		parts := strings.Split(path, "/")

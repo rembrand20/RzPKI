@@ -7,7 +7,7 @@
   <dt>Geldig</dt><dd><?= fmt_ts($info['not_before']) ?> → <?= fmt_ts($info['not_after']) ?></dd>
   <?php if ($info['san']): ?><dt>SAN</dt><dd><?= e($info['san']) ?></dd><?php endif; ?>
   <?php if ($info['eku']): ?><dt>Gebruik</dt><dd><?= e($info['eku']) ?></dd><?php endif; ?>
-  <dt>Uitgegeven via</dt><dd><?= e($c['provisioner']) ?><?php if ($req): ?> · <a href="/requests/<?= (int)$req['id'] ?>">aanvraag #<?= (int)$req['id'] ?></a> door <?= e($req['requester']) ?><?php endif; ?></dd>
+  <dt>Uitgegeven via</dt><dd><?= $tpl ? 'template ' . e($tpl['name']) : e($c['provisioner']) ?><?php if ($req): ?> · <a href="/requests/<?= (int)$req['id'] ?>">aanvraag #<?= (int)$req['id'] ?></a> door <?= e($req['requester']) ?><?php endif; ?></dd>
   <?php if ($c['status'] === 'revoked'): ?><dt>Ingetrokken</dt><dd><?= fmt_ts($c['revoked_at']) ?> · <?= e($c['revoke_reason']) ?></dd><?php endif; ?>
   <dt>SHA-256</dt><dd class="mono small"><?= e($info['sha256']) ?></dd>
 </dl>
@@ -18,7 +18,7 @@
 <?php else: ?>
 <form method="post" action="/certs/<?= e($c['serial_hex']) ?>/download"><?= csrf_field() ?>
 <?php endif; ?>
-  <?php download_panel('cert', Bundle::safeName($c['cn']), $keyMode, $c['cn'] . ' · geldig tot ' . fmt_ts($info['not_after'], false)); ?>
+  <?php download_panel('cert', Bundle::safeName($c['cn']), $keyMode, $c['cn'] . ' · geldig tot ' . fmt_ts($info['not_after'], false), $tpl); ?>
   <div class="actions"><button class="primary" data-dl-go>Downloaden</button>
   <?php if ($req): ?><a class="btn" href="/requests/<?= (int)$req['id'] ?>">Aanvraag →</a><?php endif; ?></div>
 </form></div>

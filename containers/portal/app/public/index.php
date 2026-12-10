@@ -13,6 +13,7 @@ require __DIR__ . '/../src/Brand.php';
 require __DIR__ . '/../src/Qr.php';
 require __DIR__ . '/../src/Mfa.php';
 require __DIR__ . '/../src/KeyVault.php';
+require __DIR__ . '/../src/Templates.php';
 require __DIR__ . '/../views/_ui.php';
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
@@ -382,7 +383,8 @@ route('GET', '/', function () {
     $u = App::require();
     $certs = App::setting('ica_installed') === '1' ? Certs::all() : [];
     $valid = array_filter($certs, fn($c) => $c['status'] === 'valid');
-    $expiring = array_filter($valid, fn($c) => $c['not_after'] - time() < 30 * 86400);
+    $warn = Templates::warnBySerial();
+    $expiring = array_filter($valid, fn($c) => $c['not_after'] - time() < ($warn[$c['serial_hex']] ?? 30) * 86400);
     usort($expiring, fn($a, $b) => $a['not_after'] <=> $b['not_after']);
     App::view('dashboard', [
         'stats' => ['valid' => count($valid), 'expiring' => count($expiring),
@@ -705,7 +707,7 @@ route('GET', '/certs', function () {
     $q = strtolower(trim((string)($_GET['q'] ?? '')));
     $certs = array_filter(Certs::all(), fn($c) => ($status === '' || $c['status'] === $status)
         && ($q === '' || str_contains(strtolower($c['cn'] . ' ' . $c['san'] . ' ' . $c['serial_hex']), $q)));
-    App::view('certs', ['certs' => $certs, 'status' => $status, 'q' => $q]);
+    App::view('certs', ['certs' => $certs, 'status' => $status, 'q' => $q, 'warn' => Templates::warnBySerial()]);
 });
 route('GET', '/certs/([0-9a-f]+)', function (string $hex) {
     App::require();
@@ -715,7 +717,8 @@ route('GET', '/certs/([0-9a-f]+)', function (string $hex) {
     $req = $st->fetch() ?: null;
     $u = App::user();
     $mode = $req && ($req['requester'] === $u['username'] || App::can('approver')) ? keyMode($req, $u) : '';
-    App::view('cert', ['c' => $c, 'info' => Crypto::certInfo($c['pem']), 'req' => $req, 'keyMode' => $mode]);
+    $tpl = $req ? (!empty($req['template_id']) ? Templates::get((int)$req['template_id']) : Templates::bySlug((string)$req['kind'])) : null;
+    App::view('cert', ['c' => $c, 'info' => Crypto::certInfo($c['pem']), 'req' => $req, 'keyMode' => $mode, 'tpl' => $tpl]);
 });
 route('GET', '/certs/([0-9a-f]+)/(pem|der|fullchain)', function (string $hex, string $fmt) {
     App::require();
@@ -798,6 +801,15 @@ route('POST', '/certs/download', function () {
         sodium_memzero($k);
     }
     unset($k);
+    if ($keys) {
+        $st = App::$db->prepare("SELECT * FROM requests WHERE requester = ? AND serial_hex = ?");
+        foreach (array_keys($keys) as $hex) {
+            $st->execute([$u['username'], $hex]);
+            if (($rq = $st->fetch()) && keyOnce($rq)) {
+                Requests::deleteKey($rq);
+            }
+        }
+    }
     if (!$files) {
         throw new HttpError(404, 'Geen van de gekozen certificaten gevonden.');
     }
@@ -835,15 +847,25 @@ route('POST', '/certs/([0-9a-f]+)/revoke', function (string $hex) {
 
 // ====================================================================== aanvragen
 route('GET', '/request', function () {
-    App::require();
-    App::view('request', ['kind' => $_GET['kind'] ?? 'web']);
+    $u = App::require();
+    $tpls = Templates::forUser($u);
+    $sel = Templates::find((string)($_GET['template'] ?? $_GET['kind'] ?? ''));
+    if (!$sel || !isset($tpls[$sel['id']])) {
+        $sel = $tpls ? reset($tpls) : null;
+    }
+    App::view('request', ['tpls' => $tpls, 'sel' => $sel]);
 });
 route('POST', '/request', function () {
     App::checkCsrf();
     $u = App::require();
-    $kind = post('kind');
+    $t = Templates::get((int)post('template')) ?? throw new HttpError(400, 'Kies een template.');
+    if (!Templates::allowed($t, $u)) {
+        throw new HttpError(403, "Je mag het template \"{$t['name']}\" niet gebruiken.");
+    }
+    $days = (int)post('days') ?: null;
     $keyFile = null;
-    if (post('mode') === 'csr') {
+    $mode = $t['key_source'] === 'csr' ? 'csr' : ($t['key_source'] === 'portal' ? 'generate' : post('mode'));
+    if ($mode === 'csr') {
         $csr = post('csr');
         if (!empty($_FILES['csr_file']['tmp_name']) && is_uploaded_file($_FILES['csr_file']['tmp_name'])) {
             $csr = (string)file_get_contents($_FILES['csr_file']['tmp_name']);
@@ -854,18 +876,26 @@ route('POST', '/request', function () {
             throw new HttpError(400, 'Common Name is verplicht (max 64 tekens).');
         }
         $sans = Crypto::parseSans(post('sans'));
-        if ($kind !== 'code' && !$sans['dns'] && !$sans['ip'] && !$sans['email'] && !preg_match('/[\s,;]/', $cn)) {
-            try {
-                $sans = Crypto::parseSans($cn); // CN als SAN gebruiken als het een geldige naam/IP is
+        if ($t['san']['cn_as_san'] && !preg_match('/[\s,;]/', $cn)) {
+            try { // CN als SAN toevoegen als het een geldige naam, IP of e-mailadres is (en dat type mag)
+                $cs = Crypto::parseSans($cn);
+                foreach (['dns', 'ip', 'email'] as $k) {
+                    if ($t['san'][$k]) {
+                        $sans[$k] = array_values(array_unique([...$cs[$k], ...$sans[$k]]));
+                    }
+                }
             } catch (HttpError) {
             }
         }
-        if ($kind === 'web' && !$sans['dns'] && !$sans['ip']) {
-            throw new HttpError(400, 'Geef minimaal één DNS-naam of IP op als SAN.');
+        $kt = post('key_type', $t['key_default']);
+        if (!in_array($kt, $t['key_types'], true)) {
+            throw new HttpError(400, 'Dit sleuteltype is niet toegestaan bij dit template.');
         }
-        if ($kind === 'code') {
-            $sans = ['dns' => [], 'ip' => [], 'email' => array_slice($sans['email'], 0, 1)];
-        }
+        // Eerst controleren met een tijdelijke sleutel van het gekozen type, zodat er geen sleutel wordt bewaard
+        // voor een aanvraag die het template toch weigert.
+        $key = Crypto::genKey($kt);
+        $csr = Crypto::buildCsr($key, $cn, $t['subject']['o'] !== '' ? $t['subject']['o'] : App::setting('org'), $sans);
+        Templates::check($t, Crypto::csrInfo($csr), $u, $days, true);
         if (empty($u['uk_pub'])) {
             // Nog geen persoonlijk sleutelslot (bijv. alleen met passkey ingelogd): eenmalig het wachtwoord vragen.
             $pw = is_string($_POST['account_password'] ?? null) ? $_POST['account_password'] : '';
@@ -874,15 +904,22 @@ route('POST', '/request', function () {
             }
             KeyVault::ensureUserKey($u['username'], $pw);
         }
-        $key = Crypto::genKey(post('key_type', 'rsa3072'));
-        $csr = Crypto::buildCsr($key, $cn, App::setting('org'), $sans);
         openssl_pkey_export($key, $keyPem);
         // Alleen versleuteld opslaan (sleutelkluis): eigenaar via het accountwachtwoord, beheerder via de kluissleutel.
         $keyFile = KeyVault::store($keyPem, $u['username']);
         sodium_memzero($keyPem);
     }
-    $id = Requests::create($kind, $csr, $keyFile, $u['username'], 'portal', post('note'));
-    App::flash("Aanvraag #$id ingediend. Een goedkeurder moet hem nog goedkeuren.");
+    try {
+        $id = Requests::create((int)$t['id'], $csr, $keyFile, $u['username'], 'portal', post('note'), false, $days);
+    } catch (\Throwable $e) {
+        if ($keyFile !== null && !App::$db->query('SELECT COUNT(*) FROM requests WHERE key_file = ' . App::$db->quote($keyFile))->fetchColumn()) {
+            KeyVault::wipeFile($keyFile);
+        }
+        throw $e;
+    }
+    $r = Requests::get($id);
+    App::flash($r['status'] === 'issued' ? "Aanvraag #$id is automatisch goedgekeurd en uitgegeven."
+        : "Aanvraag #$id ingediend. Een goedkeurder moet hem nog goedkeuren.");
     redirect("/requests/$id");
 });
 route('GET', '/requests', function () {
@@ -987,6 +1024,12 @@ function unlockKeys(array $u, string $mode, array $files, string $back): array
     }
     return $keys;
 }
+/** Template met "eenmalig downloaden"? */
+function keyOnce(array $r): bool
+{
+    $t = !empty($r['template_id']) ? Templates::get((int)$r['template_id']) : null;
+    return $t !== null && $t['export'] === 'once';
+}
 /** Terug naar een certificaat- of aanvraagpagina (alleen eigen paden). */
 function backTo(string $default): string
 {
@@ -997,6 +1040,7 @@ route('GET', '/requests/(\d+)', function (string $id) {
     $r = ownRequest((int)$id);
     $s = $r['key_file'] ? KeyVault::state((string)$r['key_file']) : ['present' => false];
     App::view('request_detail', ['r' => $r, 'hasKey' => $s['present'], 'keyState' => $s, 'keyMode' => keyMode($r, App::user()),
+        'tpl' => !empty($r['template_id']) ? Templates::get((int)$r['template_id']) : Templates::bySlug((string)$r['kind']),
         'info' => $r['cert_pem'] ? Crypto::certInfo($r['cert_pem']) : null]);
 });
 route('GET', '/requests/(\d+)/(cert|fullchain)', function (string $id, string $what) {
@@ -1037,7 +1081,12 @@ route('POST', '/requests/(\d+)/download', function (string $id) {
     if ($keyPem !== null) {
         sodium_memzero($keyPem);
         App::$db->prepare('UPDATE requests SET key_downloaded_at = ? WHERE id = ?')->execute([time(), (int)$id]);
-        App::audit('key_downloaded', "#$id ($what)" . ($mode === 'vault' ? " via kluissleutel, eigenaar {$r['requester']}" : ''));
+        $once = keyOnce($r);
+        if ($once) { // template "eenmalig": na de download van de server
+            Requests::deleteKey($r);
+        }
+        App::audit('key_downloaded', "#$id ($what)" . ($mode === 'vault' ? " via kluissleutel, eigenaar {$r['requester']}" : '')
+            . ($once ? ' - eenmalig, van de server gewist' : ''));
     } else {
         App::audit('cert_downloaded', "#$id ($what)");
     }
@@ -1197,6 +1246,75 @@ route('POST', '/users/([a-z0-9._-]+)', function (string $name) {
     App::flash("Gebruiker $name bijgewerkt");
     redirect('/users');
 });
+// ====================================================================== templates (beheer)
+route('GET', '/templates', function () {
+    App::require('admin');
+    $all = Templates::all();
+    $use = [];
+    foreach (App::$db->query('SELECT template_id, COUNT(*) n FROM requests WHERE template_id IS NOT NULL GROUP BY template_id') as $r) {
+        $use[(int)$r['template_id']] = (int)$r['n'];
+    }
+    App::view('templates', ['tpls' => $all, 'use' => $use]);
+});
+route('GET', '/templates/new', function () {
+    App::require('admin');
+    $t = Templates::blank();
+    if ($src = Templates::get((int)($_GET['copy'] ?? 0))) {
+        $t = $src;
+        unset($t['id']);
+        $t['name'] = mb_substr($src['name'] . ' (kopie)', 0, 64);
+        $t['slug'] = mb_substr($src['slug'], 0, 11) . '-kopie';
+    }
+    App::view('template_edit', ['t' => $t]);
+});
+route('GET', '/templates/(\d+)', function (string $id) {
+    App::require('admin');
+    App::view('template_edit', ['t' => Templates::get((int)$id) ?? throw new HttpError(404, 'Template niet gevonden')]);
+});
+route('POST', '/templates', function () {
+    App::checkCsrf();
+    App::require('admin');
+    $t = Templates::fromPost($_POST);
+    $id = Templates::save($t, null);
+    App::audit('template_created', "{$t['slug']} {$t['name']}");
+    App::flash("Template \"{$t['name']}\" aangemaakt.");
+    redirect('/templates');
+});
+route('POST', '/templates/(\d+)', function (string $id) {
+    App::checkCsrf();
+    App::require('admin');
+    $old = Templates::get((int)$id) ?? throw new HttpError(404, 'Template niet gevonden');
+    $t = Templates::fromPost($_POST, $old);
+    if ($t['slug'] !== $old['slug'] && Templates::inUse($old['id'])) {
+        throw new HttpError(400, 'De code van een template dat al gebruikt is, kan niet meer veranderen (de CLI en oude aanvragen gebruiken hem).');
+    }
+    Templates::save($t, (int)$id);
+    App::audit('template_updated', "{$t['slug']} {$t['name']}");
+    App::flash("Template \"{$t['name']}\" opgeslagen. Geldt voor nieuwe aanvragen; bestaande certificaten veranderen niet.");
+    redirect('/templates');
+});
+route('POST', '/templates/(\d+)/delete', function (string $id) {
+    App::checkCsrf();
+    App::require('admin');
+    $t = Templates::get((int)$id) ?? throw new HttpError(404, 'Template niet gevonden');
+    if ($n = Templates::inUse($t['id'])) {
+        App::$db->prepare('UPDATE templates SET active = 0 WHERE id = ?')->execute([$t['id']]);
+        App::flash("\"{$t['name']}\" is $n keer gebruikt en daarom uitgezet in plaats van verwijderd.", 'warn');
+    } else {
+        App::$db->prepare('DELETE FROM templates WHERE id = ?')->execute([$t['id']]);
+        App::flash("Template \"{$t['name']}\" verwijderd.");
+    }
+    App::audit('template_deleted', "{$t['slug']} {$t['name']}");
+    redirect('/templates');
+});
+route('POST', '/templates/ca', function () {
+    App::checkCsrf();
+    App::require('admin');
+    Pki::ensureCaConfig();
+    App::flash('De CA is bijgewerkt voor certificaattemplates.');
+    redirect('/templates');
+});
+
 route('GET', '/tokens', function () {
     $u = App::require();
     $st = App::$db->prepare('SELECT * FROM tokens WHERE username = ? ORDER BY id DESC');
@@ -1252,7 +1370,7 @@ function apiUser(): array
 }
 function apiRequest(array $r): array
 {
-    return ['id' => (int)$r['id'], 'kind' => $r['kind'], 'cn' => $r['cn'], 'sans' => $r['sans'], 'status' => $r['status'],
+    return ['id' => (int)$r['id'], 'kind' => $r['kind'], 'template' => $r['kind'], 'cn' => $r['cn'], 'sans' => $r['sans'], 'status' => $r['status'],
         'serial' => $r['serial_hex'], 'created_at' => (int)$r['created_at'], 'error' => $r['error'],
         'certificate' => $r['status'] === 'issued' ? $r['cert_pem'] : null,
         'chain' => $r['status'] === 'issued' ? $r['chain_pem'] : null];
@@ -1260,6 +1378,14 @@ function apiRequest(array $r): array
 route('GET', '/api/v1/ca', fn() => App::json(['root' => Pki::publicFile('root.crt.pem'),
     'intermediate' => Pki::publicFile('intermediate.crt.pem'), 'fqdn' => App::setting('fqdn'),
     'acme_directory' => 'https://' . App::setting('fqdn') . ':' . (getenv('CA_PUBLIC_PORT') ?: '9000') . '/acme/acme/directory']));
+route('GET', '/api/v1/templates', function () {
+    [$u] = apiUser();
+    App::json(array_values(array_map(fn($t) => ['id' => $t['id'], 'code' => $t['slug'], 'name' => $t['name'],
+        'description' => $t['description'], 'days' => $t['days'], 'max_days' => $t['max_days'], 'eku' => $t['eku'],
+        'key_types' => $t['key_types'], 'key_default' => $t['key_default'], 'key_source' => $t['key_source'], 'approval' => $t['approval'],
+        'san' => $t['san'], 'win_noexport' => $t['win_noexport'],
+        'domains' => $t['restrict_domains'] ? $t['domains'] : []], Templates::forUser($u))));
+});
 route('GET', '/api/v1/me', function () {
     [$u, $t] = apiUser();
     App::json(['username' => $u['username'], 'role' => $u['role'], 'token' => $t['name'], 'auto_approve' => (bool)$t['auto_approve']]);
@@ -1267,8 +1393,8 @@ route('GET', '/api/v1/me', function () {
 route('POST', '/api/v1/requests', function () {
     [$u, $t] = apiUser();
     $b = json_decode((string)file_get_contents('php://input'), true) ?: [];
-    $id = Requests::create((string)($b['kind'] ?? 'web'), (string)($b['csr'] ?? ''), null, $u['username'], 'api',
-        (string)($b['note'] ?? 'via CLI'), (bool)$t['auto_approve']);
+    $id = Requests::create((string)($b['template'] ?? $b['kind'] ?? 'web'), (string)($b['csr'] ?? ''), null, $u['username'], 'api',
+        (string)($b['note'] ?? 'via CLI'), (bool)$t['auto_approve'], isset($b['days']) ? (int)$b['days'] : null);
     App::json(apiRequest(Requests::get($id)), 201);
 });
 route('GET', '/api/v1/requests', function () {

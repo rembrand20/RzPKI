@@ -265,14 +265,60 @@ func cmdTrust(args []string) error {
 	return errors.New("onbekende Linux-distributie; installeer " + tmp + " handmatig")
 }
 
-var kinds = map[string]bool{"web": true, "client": true, "code": true}
+type apiTemplate struct {
+	ID          int             `json:"id"`
+	Code        string          `json:"code"`
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	Days        int             `json:"days"`
+	MaxDays     int             `json:"max_days"`
+	EKU         []string        `json:"eku"`
+	KeyTypes    []string        `json:"key_types"`
+	KeyDefault  string          `json:"key_default"`
+	KeySource   string          `json:"key_source"`
+	Approval    string          `json:"approval"`
+	Domains     []string        `json:"domains"`
+	SAN         map[string]bool `json:"san"`
+	WinNoExport bool            `json:"win_noexport"`
+}
+
+func templates(c *client) ([]apiTemplate, error) {
+	var ts []apiTemplate
+	err := c.do("GET", "/api/v1/templates", nil, &ts)
+	return ts, err
+}
+
+func cmdTemplates() error {
+	cfg, err := loadConfig()
+	if err != nil {
+		return err
+	}
+	ts, err := templates(newClient(cfg))
+	if err != nil {
+		return err
+	}
+	for _, t := range ts {
+		auto := ""
+		if t.Approval == "auto" {
+			auto = ", direct uitgegeven"
+		}
+		fmt.Printf("%-12s %s\n             %s\n             %s · %d dagen (max %d) · sleutel %s%s\n",
+			t.Code, t.Name, t.Description, strings.Join(t.EKU, "+"), t.Days, t.MaxDays, strings.Join(t.KeyTypes, "/"), auto)
+		if len(t.Domains) > 0 {
+			fmt.Printf("             alleen %s\n", strings.Join(t.Domains, ", "))
+		}
+	}
+	return nil
+}
 
 func cmdRequest(args []string) error {
 	fs := flag.NewFlagSet("request", flag.ExitOnError)
-	kind := fs.String("type", "web", "web | client | code")
+	tplName := fs.String("template", "", "template-code (zie: rzpki templates), standaard web")
+	kind := fs.String("type", "", "verouderd: hetzelfde als --template")
+	days := fs.Int("days", 0, "geldigheid in dagen (standaard die van het template)")
 	cn := fs.String("cn", "", "Common Name")
-	sans := fs.String("san", "", "SAN's, komma-gescheiden (DNS, IP, e-mail). Web: leeg = CN")
-	keyType := fs.String("key", "ec256", "ec256 | ec384 | rsa2048 | rsa3072 | rsa4096")
+	sans := fs.String("san", "", "SAN's, komma-gescheiden (DNS, IP, e-mail). Leeg = CN (als het template dat doet)")
+	keyType := fs.String("key", "", "ec256 | ec384 | rsa2048 | rsa3072 | rsa4096 (standaard die van het template)")
 	out := fs.String("out", ".", "map voor sleutel en certificaten (Linux/PEM-modus)")
 	note := fs.String("note", "", "notitie voor de goedkeurder")
 	wait := fs.Bool("wait", false, "wachten tot de aanvraag is goedgekeurd")
@@ -280,29 +326,68 @@ func cmdRequest(args []string) error {
 	store := fs.Bool("store", false, "Windows: sleutel in de certificaatstore maken (certreq)")
 	user := fs.Bool("user", false, "Windows: CurrentUser-store i.p.v. LocalMachine (bijv. code signing)")
 	_ = fs.Parse(args)
-	if !kinds[*kind] {
-		return errors.New("--type moet web, client of code zijn")
+	code := *tplName
+	if code == "" {
+		code = *kind
+	}
+	if code == "" {
+		code = "web"
 	}
 	if *cn == "" {
 		return errors.New("--cn is verplicht")
-	}
-	dns, ips, emails, err := splitSANs(*sans)
-	if err != nil {
-		return err
-	}
-	if *kind != "code" && len(dns)+len(ips)+len(emails) == 0 && !strings.ContainsAny(*cn, " ,;") {
-		if d, i, _, e := splitSANs(*cn); e == nil {
-			dns, ips = d, i
-		}
-	}
-	if *kind == "web" && len(dns)+len(ips) == 0 {
-		return errors.New("een webcertificaat heeft een DNS-naam of IP nodig (--san)")
 	}
 	cfg, err := loadConfig()
 	if err != nil {
 		return err
 	}
 	c := newClient(cfg)
+	ts, err := templates(c)
+	if err != nil {
+		return err
+	}
+	var t *apiTemplate
+	var codes []string
+	for i := range ts {
+		codes = append(codes, ts[i].Code)
+		if ts[i].Code == code {
+			t = &ts[i]
+		}
+	}
+	if t == nil {
+		return fmt.Errorf("onbekend template %q; beschikbaar: %s", code, strings.Join(codes, ", "))
+	}
+	if t.KeySource == "portal" {
+		return fmt.Errorf("bij template %q maakt het portal de sleutel; vraag dit certificaat aan in het portal", code)
+	}
+	if *keyType == "" {
+		*keyType = t.KeyDefault
+	}
+	dns, ips, emails, err := splitSANs(*sans)
+	if err != nil {
+		return err
+	}
+	if t.SAN["cn_as_san"] && !strings.ContainsAny(*cn, " ,;") {
+		if d, i, e, err := splitSANs(*cn); err == nil {
+			if t.SAN["dns"] && len(d) > 0 && !contains(dns, d[0]) {
+				dns = append(d, dns...)
+			}
+			if t.SAN["ip"] && len(i) > 0 && !containsIP(ips, i[0]) {
+				ips = append(i, ips...)
+			}
+			if t.SAN["email"] && len(e) > 0 && !contains(emails, e[0]) {
+				emails = append(e, emails...)
+			}
+		}
+	}
+	if t.SAN["required"] && len(dns)+len(ips)+len(emails) == 0 {
+		return fmt.Errorf("template %q heeft minimaal één SAN nodig (--san)", code)
+	}
+	signOnly := true
+	for _, e := range t.EKU {
+		if e != "codeSigning" && e != "timeStamping" {
+			signOnly = false
+		}
+	}
 	name := fileName(*cn)
 
 	var csrPEM []byte
@@ -310,7 +395,7 @@ func cmdRequest(args []string) error {
 		if runtime.GOOS != "windows" {
 			return errors.New("--store werkt alleen op Windows")
 		}
-		csrPEM, err = winCreateRequest(*cn, dns, ips, emails, *keyType, *user, *kind == "code")
+		csrPEM, err = winCreateRequest(*cn, dns, ips, emails, *keyType, *user, signOnly, !t.WinNoExport)
 	} else {
 		csrPEM, err = createKeyAndCSR(*out, name, *cn, dns, ips, emails, *keyType)
 	}
@@ -318,7 +403,11 @@ func cmdRequest(args []string) error {
 		return err
 	}
 	var r apiRequest
-	if err := c.do("POST", "/api/v1/requests", map[string]string{"kind": *kind, "csr": string(csrPEM), "note": *note}, &r); err != nil {
+	body := map[string]any{"template": code, "csr": string(csrPEM), "note": *note}
+	if *days > 0 {
+		body["days"] = *days
+	}
+	if err := c.do("POST", "/api/v1/requests", body, &r); err != nil {
 		return err
 	}
 	fmt.Printf("Aanvraag #%d ingediend (status: %s)\n", r.ID, r.Status)
@@ -461,7 +550,7 @@ func createKeyAndCSR(out, name, cn string, dns []string, ips []net.IP, emails []
 }
 
 // ------------------------------------------------------------------ Windows (certreq)
-func winCreateRequest(cn string, dns []string, ips []net.IP, emails []string, kt string, user, code bool) ([]byte, error) {
+func winCreateRequest(cn string, dns []string, ips []net.IP, emails []string, kt string, user, code, exportable bool) ([]byte, error) {
 	alg := map[string]string{"ec256": "KeyAlgorithm = ECDSA_P256", "ec384": "KeyAlgorithm = ECDSA_P384",
 		"rsa2048": "KeyAlgorithm = RSA\nKeyLength = 2048", "rsa3072": "KeyAlgorithm = RSA\nKeyLength = 3072",
 		"rsa4096": "KeyAlgorithm = RSA\nKeyLength = 4096"}[kt]
@@ -474,7 +563,11 @@ func winCreateRequest(cn string, dns []string, ips []net.IP, emails []string, kt
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "[Version]\nSignature=\"$Windows NT$\"\n\n[NewRequest]\nSubject = \"CN=%s\"\n%s\n", strings.ReplaceAll(cn, `"`, ""), alg)
-	fmt.Fprintf(&b, "MachineKeySet = %s\nExportable = TRUE\nRequestType = PKCS10\nHashAlgorithm = SHA256\n", machine)
+	exp := "FALSE"
+	if exportable {
+		exp = "TRUE"
+	}
+	fmt.Fprintf(&b, "MachineKeySet = %s\nExportable = %s\nRequestType = PKCS10\nHashAlgorithm = SHA256\n", machine, exp)
 	b.WriteString("ProviderName = \"Microsoft Software Key Storage Provider\"\n")
 	if strings.HasPrefix(kt, "rsa") && !code {
 		b.WriteString("KeyUsage = 0xa0\n") // digitalSignature + keyEncipherment
@@ -626,8 +719,9 @@ func usage() {
 Gebruik:
   rzpki config  --server https://pki.example --token rzp_... [--fingerprint SHA256]
   rzpki trust                          root CA in de trust store van dit systeem zetten
-  rzpki request --type web|client|code --cn NAAM [--san a,b,ip] [--key ec256|rsa3072|...]
-                [--out MAP] [--wait] [--note TEKST]
+  rzpki templates                      templates die jij mag gebruiken
+  rzpki request --template CODE --cn NAAM [--san a,b,ip] [--key ec256|rsa3072|...]
+                [--days N] [--out MAP] [--wait] [--note TEKST]
                 [--store [--user]]     Windows: sleutel in certstore via certreq
   rzpki status  <id>
   rzpki fetch   <id> [--out MAP] [--store [--user]]
@@ -651,6 +745,8 @@ func main() {
 		err = cmdTrust(os.Args[2:])
 	case "request":
 		err = cmdRequest(os.Args[2:])
+	case "templates":
+		err = cmdTemplates()
 	case "fetch":
 		err = cmdFetch(os.Args[2:])
 	case "status":
@@ -667,4 +763,22 @@ func main() {
 		fmt.Fprintln(os.Stderr, "FOUT:", err)
 		os.Exit(1)
 	}
+}
+
+func contains(list []string, s string) bool {
+	for _, x := range list {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}
+
+func containsIP(list []net.IP, ip net.IP) bool {
+	for _, x := range list {
+		if x.Equal(ip) {
+			return true
+		}
+	}
+	return false
 }

@@ -12,7 +12,7 @@ final class App
     public const DEFAULTS = [
         'fqdn' => 'pki.thuis.example.nl', 'org' => 'RzPKI', 'country' => 'NL',
         'root_cn' => 'RzPKI Root CA', 'root_days' => '7300', 'root_key' => 'rsa4096', 'root_crl_days' => '180',
-        'name_constraints' => '', 'portal_sans' => '', 'keyvault_pub' => '', 'keyvault_fp' => '', 'keyvault_pending_pub' => '', 'key_purge_try' => '0',
+        'name_constraints' => '', 'portal_sans' => '', 'keyvault_pub' => '', 'keyvault_fp' => '', 'keyvault_pending_pub' => '', 'key_purge_try' => '0', 'ca_config_v' => '1',
         'ica_cn' => 'RzPKI Issuing CA', 'ica_days' => '3650', 'ica_key' => 'rsa3072',
         'acme_days' => '90', 'web_days' => '397', 'client_days' => '397', 'code_days' => '1095',
         'allow_self_approve' => '1',
@@ -62,12 +62,14 @@ final class App
                 alg INT, sign_count BIGINT DEFAULT 0, name VARCHAR(64), created_at INT, last_used INT)",
             "CREATE TABLE IF NOT EXISTS recovery_codes (id $ai, username VARCHAR(32) NOT NULL, code_hash CHAR(64) NOT NULL,
                 created_at INT, used_at INT)",
+            "CREATE TABLE IF NOT EXISTS templates (id $ai, slug VARCHAR(16) NOT NULL UNIQUE, name VARCHAR(64) NOT NULL, cfg $text,
+                active TINYINT DEFAULT 1, sort INT DEFAULT 0, created_at INT, updated_at INT)",
         ];
         foreach ($stmts as $s) {
             self::$db->exec($s);
         }
         // kolommen toegevoegd in latere versies
-        foreach (['requests' => ['key_downloaded_at INT'],
+        foreach (['requests' => ['key_downloaded_at INT', 'template_id INT', 'days INT'],
                   'users' => ['totp_secret VARCHAR(255)', 'totp_last BIGINT', 'wa_handle VARCHAR(64)', 'uk_pub VARCHAR(64)', 'uk_sec TEXT']] as $tbl => $cols) {
             foreach ($cols as $col) {
                 try {
@@ -78,6 +80,11 @@ final class App
             }
         }
         self::removePlainKeys();
+        try {
+            Templates::seed();
+        } catch (\Throwable $e) {
+            error_log('templates: ' . $e->getMessage());
+        }
         try {
             Pki::repairPublicPems();
         } catch (\Throwable $e) {

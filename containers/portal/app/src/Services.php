@@ -71,30 +71,36 @@ final class Requests
         'code' => 'Code signing (PowerShell / Authenticode)',
     ];
 
-    public static function create(string $kind, string $csrPem, ?string $keyFile, string $requester, string $source,
-                                  string $note = '', bool $autoApprove = false): int
+    /**
+     * Nieuwe aanvraag volgens een template ($tpl: id of code; de oude typen web/client/code zijn de codes van
+     * de starttemplates). Wordt automatisch goedgekeurd als het template of het API-token dat zegt.
+     */
+    public static function create(string|int $tpl, string $csrPem, ?string $keyFile, string $requester, string $source,
+                                  string $note = '', bool $autoApprove = false, ?int $days = null): int
     {
-        if (!isset(self::KINDS[$kind])) {
-            throw new HttpError(400, 'Onbekend certificaattype');
-        }
+        $t = Templates::find($tpl) ?? throw new HttpError(400, "Onbekend template: $tpl");
         $info = Crypto::csrInfo($csrPem);
         $flat = Crypto::flatSans($info['sans']);
         if ($info['cn'] === '' && !$flat) {
             throw new HttpError(400, 'De CSR heeft geen Common Name en geen SAN.');
         }
-        if ($kind === 'web' && !$info['sans']['dns'] && !$info['sans']['ip']) {
-            throw new HttpError(400, 'Een webcertificaat heeft minimaal één DNS-naam of IP als SAN nodig.');
-        }
         if (App::setting('ica_installed') !== '1') {
             throw new HttpError(409, 'De intermediate CA is nog niet geïnstalleerd.');
         }
-        App::$db->prepare('INSERT INTO requests(kind, cn, sans, csr, key_file, requester, source, status, note, created_at)
-            VALUES(?,?,?,?,?,?,?,?,?,?)')->execute([$kind, $info['cn'] ?: $flat[0], json_encode($info['sans']),
+        $u = App::getUser($requester) ?? throw new HttpError(403, 'Onbekende gebruiker');
+        $days = Templates::check($t, $info, $u, $days, $keyFile !== null);
+        App::$db->prepare('INSERT INTO requests(kind, template_id, days, cn, sans, csr, key_file, requester, source, status, note, created_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?)')->execute([$t['slug'], $t['id'], $days, $info['cn'] ?: $flat[0], json_encode($info['sans']),
             $info['pem'], $keyFile, $requester, $source, 'pending', mb_substr($note, 0, 500), time()]);
         $id = (int)App::$db->lastInsertId();
-        App::audit('request_created', "#$id $kind {$info['cn']} via $source", $requester);
-        if ($autoApprove) {
-            self::approve($id, $requester . ' (auto)', true);
+        App::audit('request_created', "#$id {$t['slug']} {$info['cn']} via $source ($days dagen)", $requester);
+        if ($autoApprove || $t['approval'] === 'auto') {
+            try {
+                self::approve($id, $requester . ' (auto)', true);
+            } catch (HttpError $e) {
+                // blijft pending met de foutmelding; een goedkeurder kan het opnieuw proberen
+                error_log("auto-goedkeuren #$id: " . $e->getMessage());
+            }
         }
         return $id;
     }
@@ -141,7 +147,17 @@ final class Requests
             throw new HttpError(403, 'Vier-ogenprincipe: je kunt je eigen aanvraag niet goedkeuren.');
         }
         try {
-            $res = App::stepCa()->sign($r['kind'], $r['csr'], $r['cn'], Crypto::flatSans($r['sans']));
+            $t = !empty($r['template_id']) ? Templates::get((int)$r['template_id']) : null;
+            if ($t) {
+                Pki::ensureCaConfig();
+                $info = Crypto::csrInfo($r['csr']);
+                // nooit langer dan de intermediate (min. een dag marge)
+                $icaLeft = (int)floor((Crypto::certInfo(App::setting('ica_pem'))['not_after'] - time()) / 86400) - 1;
+                $days = max(1, min((int)($r['days'] ?: $t['days']), $icaLeft));
+                $res = App::stepCa()->signTemplate($r['csr'], $r['cn'], Crypto::flatSans($r['sans']), Templates::certClaims($t, $info), $days);
+            } else {
+                $res = App::stepCa()->sign($r['kind'], $r['csr'], $r['cn'], Crypto::flatSans($r['sans']));
+            }
         } catch (\Throwable $e) {
             App::$db->prepare('UPDATE requests SET error = ? WHERE id = ?')->execute([$e->getMessage(), $id]);
             throw new HttpError(502, 'Tekenen mislukt: ' . $e->getMessage());
@@ -294,7 +310,7 @@ final class Pki
         $step('Provisioners, templates en ca.json genereren');
         $ca = App::stepCa();
         $jwks = [];
-        foreach (array_keys(StepCa::PROVISIONERS) as $kind) {
+        foreach ([...array_keys(StepCa::PROVISIONERS), 'tpl'] as $kind) {
             $jwks[$kind] = $ca->createProvisionerKey($kind);
         }
         $root = Crypto::cleanPem($s['root_pem']);
@@ -309,11 +325,35 @@ final class Pki
             'templates' => StepCa::templates($s['org'], App::publishBase() . '/crl/ica.crl'),
             'root_pem' => $root, 'intermediate_pem' => $ica,
         ]);
-        App::saveSettings(['ica_installed' => '1', 'ica_pem' => $ica]);
+        App::saveSettings(['ica_installed' => '1', 'ica_pem' => $ica, 'ca_config_v' => (string)StepCa::CONFIG_V]);
         App::audit('intermediate_installed', Crypto::certInfo($ica)['sha256']);
 
         $step('TLS-certificaat voor het portal uitgeven');
         self::issuePortalCert();
+    }
+
+    /**
+     * Brengt de configuratie van een bestaande CA op de huidige versie (bijv. de templates-provisioner toevoegen).
+     * Herstart step-ca; bij een fout zet de agent de oude configuratie terug.
+     */
+    public static function ensureCaConfig(): void
+    {
+        $s = App::settings();
+        if ($s['ica_installed'] !== '1' || (int)$s['ca_config_v'] >= StepCa::CONFIG_V) {
+            return;
+        }
+        $ca = App::stepCa();
+        $jwks = [];
+        foreach (array_keys(StepCa::PROVISIONERS) as $kind) {
+            $jwks[$kind] = $ca->publicJwkFor($kind) ?? throw new \RuntimeException("Provisioner-sleutel '$kind' ontbreekt");
+        }
+        $jwks['tpl'] = $ca->publicJwkFor('tpl') ?? $ca->createProvisionerKey('tpl');
+        App::agent()->call('ca/configure', [
+            'ca_json' => StepCa::caJson($s, $jwks),
+            'templates' => StepCa::templates($s['org'], App::publishBase() . '/crl/ica.crl'),
+        ]);
+        App::saveSettings(['ca_config_v' => (string)StepCa::CONFIG_V]);
+        App::audit('ca_reconfigured', 'versie ' . StepCa::CONFIG_V . ' (certificaattemplates)', 'system');
     }
 
     /**

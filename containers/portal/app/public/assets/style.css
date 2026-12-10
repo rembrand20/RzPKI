@@ -194,3 +194,12 @@ ol.codes{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 24px
 .narrow-wide{max-width:620px}
 @media (max-width:640px){.totp-setup{grid-template-columns:1fr}.qr-box{justify-self:start}}
 @media print{.side,.actions,.flash{display:none!important}.app{display:block}ol.codes{border-color:#000;background:#fff;color:#000}}
+/* templatekeuze */
+.tplpick{display:grid;gap:10px;grid-template-columns:repeat(auto-fill,minmax(230px,1fr))}
+.tplc{display:flex;flex-direction:column;gap:4px;border:1px solid var(--line);border-radius:10px;padding:10px 12px;cursor:pointer;font-weight:400;margin:0;background:var(--card)}
+.tplc input{display:none}.tplc b{font-size:15px}.tplc.on{border-color:var(--brand);box-shadow:0 0 0 2px color-mix(in srgb,var(--brand) 25%,transparent)}
+.tplc:hover{border-color:var(--brand)}
+.tplform fieldset{border:1px solid var(--line);border-radius:10px;padding:6px 16px 14px;margin:0 0 16px}
+.tplform legend{font-weight:700;padding:0 6px}
+.checks{display:flex;flex-wrap:wrap;gap:4px 18px}.checks label{font-weight:400;display:flex;gap:6px;align-items:center;margin:6px 0}
+.ok-c{color:var(--ok)}

@@ -42,6 +42,11 @@
     poll();
   }
 
+  // Keuze die direct het formulier verstuurt (templatekeuze bij aanvragen)
+  document.querySelectorAll('[data-autosubmit]').forEach(function (i) {
+    i.addEventListener('change', function () { i.form.submit(); });
+  });
+
   // "Terug"-links (CSP staat geen javascript:-links toe)
   document.querySelectorAll('a[data-back]').forEach(function (a) {
     a.addEventListener('click', function (ev) { if (history.length > 1) { ev.preventDefault(); history.back(); } });
@@ -57,8 +62,8 @@
   });
 
   // Downloadpaneel met schuifjes: lijst "Je krijgt" bijwerken, keuze onthouden, regels controleren
-  var PREF = 'rzpki-download';
   document.querySelectorAll('.dl[data-dl]').forEach(function (dl) {
+    var PREF = dl.getAttribute('data-pref') || 'rzpki-download';
     var mode = dl.getAttribute('data-dl'), name = dl.getAttribute('data-name'), hasKey = dl.getAttribute('data-key') === '1';
     var form = dl.closest('form'), go = form.querySelector('[data-dl-go]'), goText = go ? go.textContent : '';
     var box = function (k) { return dl.querySelector('[data-k="' + k + '"]'); };
@@ -100,6 +105,8 @@
     };
 
     var render = function () {
+      var ke = dl.querySelector('[data-keyenc]');
+      if (ke) { ke.style.visibility = on('pem') ? '' : 'hidden'; if (!on('pem')) { box('keyenc').value = '0'; } }
       var r = files(), ul = dl.querySelector('[data-files]'), zip = mode === 'bulk' || r.f.length > 1;
       ul.textContent = '';
       var add = function (text, cls, tag) {

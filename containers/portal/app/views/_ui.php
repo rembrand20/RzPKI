@@ -25,7 +25,7 @@ function status_pill(string $st): string
 
 function kind_label(string $k): string
 {
-    return ['web' => 'Web', 'client' => 'Client', 'code' => 'Code signing'][$k] ?? $k;
+    return Templates::label($k);
 }
 
 function san_list(array $s): string
@@ -57,17 +57,20 @@ function kv_key_fields(string $name = 'kv_key', string $label = 'Kluissleutel'):
  * $keyMode: '' (geen sleutel), owner (accountwachtwoord), legacy (downloadwachtwoord van een
  * oude aanvraag), vault (beheerder met kluissleutel), unlinked (sleutel bestaat maar is niet te openen).
  */
-function download_panel(string $mode, string $name, string $keyMode = '', string $subtitle = ''): void
+function download_panel(string $mode, string $name, string $keyMode = '', string $subtitle = '', ?array $tpl = null): void
 {
     $s = App::settings();
     $hasKey = in_array($keyMode, ['owner', 'legacy', 'vault'], true);
-    $sw = function (string $k, string $title, string $sub) {
-        $on = Bundle::OPTIONS[$k] ? ' checked' : '';
-        echo '<label class="sw"><span class="t"><b>' . e($title) . '</b><span>'
+    $def = ($tpl['dl'] ?? []) + Bundle::OPTIONS;
+    $once = $hasKey && ($tpl['export'] ?? '') === 'once';
+    $sw = function (string $k, string $title, string $sub, bool $badge = false) use ($def) {
+        $on = !empty($def[$k]) ? ' checked' : '';
+        echo '<label class="sw"><span class="t"><b>' . e($title) . ($badge ? ' <span class="once">eenmalig</span>' : '') . '</b><span>'
             . e($sub) . '</span></span><span class="tg"><input type="checkbox" name="' . $k . '" value="1" data-k="' . $k . '"' . $on
             . '><i></i></span></label>';
     };
-    echo '<div class="dl" data-dl="' . e($mode) . '" data-name="' . e($name) . '" data-key="' . ($hasKey ? '1' : '0') . '">';
+    echo '<div class="dl" data-dl="' . e($mode) . '" data-name="' . e($name) . '" data-key="' . ($hasKey ? '1' : '0')
+        . '" data-pref="rzpki-download' . ($tpl ? '-' . e($tpl['slug']) : '') . '">';
     echo '<div class="cols"><div><p class="sub">Wat</p>';
     $sw('crt', $mode === 'bulk' ? 'Certificaten' : 'Certificaat', $subtitle ?: 'het certificaat zelf');
     $sw('ica', 'Intermediate CA', $s['ica_cn'] . ' — servers sturen deze mee');
@@ -75,7 +78,7 @@ function download_panel(string $mode, string $name, string $keyMode = '', string
     if ($hasKey) {
         $sw('key', $mode === 'bulk' ? 'Privésleutels' : 'Privésleutel', $mode === 'bulk'
             ? 'van je eigen certificaten die in de sleutelkluis staan'
-            : 'staat versleuteld in de sleutelkluis · zo vaak als je wilt');
+            : ($once ? 'staat versleuteld klaar · na het downloaden van de server gewist' : 'staat versleuteld in de sleutelkluis · zo vaak als je wilt'), $once);
     }
     echo '</div><div><p class="sub">Formaat <span class="mute">(meerdere mag)</span></p>';
     $sw('pem', 'PEM', 'Linux, nginx, Apache, Home Assistant');
@@ -101,8 +104,13 @@ function download_panel(string $mode, string $name, string $keyMode = '', string
             echo '<label>Je accountwachtwoord <span class="hint">ontgrendelt de sleutel · alleen in het geheugen ontsleuteld</span></label>'
                 . '<input type="password" name="unlock_password" autocomplete="current-password">';
         }
-        echo '</div><div><label>Sleutel als PEM</label><select name="keyenc" data-k="keyenc"><option value="0">onversleuteld (nginx, Home Assistant)</option>'
-            . '<option value="1">versleuteld met een wachtwoord (PKCS#8)</option></select></div></div></div>';
+        echo '</div><div data-keyenc><label>Sleutel als PEM</label><select name="keyenc" data-k="keyenc"><option value="0">onversleuteld (nginx, Home Assistant)</option>'
+            . '<option value="1">versleuteld met een wachtwoord (PKCS#8)</option></select></div></div>';
+        if ($once) {
+            echo '<div class="flash warn" style="margin-top:10px"><b>Eenmalig:</b> dit template wist de sleutel direct na het downloaden van de server. '
+                . 'Zet nu alle formaten aan die je nodig hebt.</div>';
+        }
+        echo '</div>';
     }
     echo '<div data-pfxpw hidden><div class="row" style="margin-top:12px"><div><label><span data-pwlabel>PFX-wachtwoord</span> '
         . '<span class="hint" data-pwhint data-opt="optioneel; leeg = zonder wachtwoord" data-req="verplicht met sleutel · min. 8 tekens">optioneel; leeg = zonder wachtwoord</span></label>'
