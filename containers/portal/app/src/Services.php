@@ -162,7 +162,21 @@ final class Requests
         }
         App::$db->prepare('UPDATE requests SET status = ?, decided_by = ?, decided_at = ?, error = ? WHERE id = ?')
             ->execute(['rejected', $by, time(), $reason ?: null, $id]);
+        self::deleteKey($r);
         App::audit('request_rejected', "#$id {$r['cn']} $reason", $by);
+    }
+
+    /** Versleutelde privésleutel van de server wissen (na download, afwijzing of annulering). */
+    public static function deleteKey(array $r): void
+    {
+        if (!empty($r['key_file'])) {
+            $f = App::$data . '/keys/' . basename((string)$r['key_file']);
+            if (is_file($f)) {
+                file_put_contents($f, str_repeat("\0", (int)filesize($f)));
+                unlink($f);
+            }
+            App::$db->prepare('UPDATE requests SET key_file = NULL WHERE id = ?')->execute([(int)$r['id']]);
+        }
     }
 
     public static function fullchain(array $r): string
@@ -187,11 +201,11 @@ final class Pki
         return is_file($f) ? (string)file_get_contents($f) : null;
     }
 
-    private static function rootParams(string $pass): array
+    private static function rootParams(string $pass, string $vaultKey = ''): array
     {
         $s = App::settings();
         return [
-            'passphrase' => $pass, 'cn' => $s['root_cn'], 'o' => $s['org'], 'c' => strtoupper($s['country']),
+            'passphrase' => $pass, 'vault_key' => $vaultKey, 'cn' => $s['root_cn'], 'o' => $s['org'], 'c' => strtoupper($s['country']),
             'days' => (int)$s['root_days'], 'key_type' => $s['root_key'], 'intermediate_days' => (int)$s['ica_days'],
             'crl_days' => (int)$s['root_crl_days'], 'publish_base_url' => App::publishBase(),
             'name_constraints' => $s['name_constraints'],
@@ -204,7 +218,11 @@ final class Pki
         self::writePublic('root.crl', $der);
     }
 
-    public static function installRoot(string $pass): void
+    /**
+     * Root aanmaken. De root blijft daarna aan (alleen in het geheugen) tot de beheerder de nieuwe
+     * vault-sleutel heeft gedownload en gecontroleerd; pas dan wordt hij versleuteld en uitgezet.
+     */
+    public static function installRoot(string $pass): string
     {
         $res = App::agent()->call('root/install', self::rootParams($pass));
         $cert = $res['cert'];
@@ -213,18 +231,19 @@ final class Pki
         App::saveSettings(['root_installed' => '1', 'root_pem' => $cert]);
         $crl = App::agent()->call('root/crl', ['passphrase' => $pass]);
         self::storeCrl($crl['crl']);
-        App::audit('root_installed', Crypto::certInfo($cert)['sha256']);
+        App::audit('root_installed', Crypto::certInfo($cert)['sha256'] . ' vault ' . $res['fingerprint']);
+        return (string)$res['fingerprint'];
     }
 
-    public static function renewRootCrl(string $pass): void
+    public static function renewRootCrl(string $pass, string $vaultKey = ''): void
     {
-        $crl = App::agent()->call('root/crl', ['passphrase' => $pass]);
+        $crl = App::agent()->call('root/crl', ['passphrase' => $pass, 'vault_key' => $vaultKey]);
         self::storeCrl($crl['crl']);
         App::audit('root_crl_renewed');
     }
 
     /** @param callable(string):void $step voortgangsmelding */
-    public static function installIntermediate(string $pass, callable $step): void
+    public static function installIntermediate(string $pass, string $vaultKey, callable $step): void
     {
         $s = App::settings();
         if ($s['root_installed'] !== '1') {
@@ -238,9 +257,9 @@ final class Pki
         $step('Sleutel en CSR voor de intermediate maken');
         $csr = $agent->call('ca/prepare', ['cn' => $s['ica_cn'], 'key_type' => $s['ica_key']])['csr'];
 
-        $step('Root CA tijdelijk starten en de intermediate laten tekenen');
-        $ica = $agent->call('root/sign', self::rootParams($pass) + ['csr' => $csr])['cert'];
-        $crl = $agent->call('root/crl', ['passphrase' => $pass])['crl'];
+        $step('Root CA tijdelijk openen en de intermediate laten tekenen');
+        $ica = $agent->call('root/sign', self::rootParams($pass, $vaultKey) + ['csr' => $csr])['cert'];
+        $crl = $agent->call('root/crl', ['passphrase' => $pass, 'vault_key' => $vaultKey])['crl'];
         self::storeCrl($crl);
 
         $step('Provisioners, templates en ca.json genereren');

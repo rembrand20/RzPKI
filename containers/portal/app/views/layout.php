@@ -34,5 +34,6 @@ $nav = function (string $href, string $label, bool $on) { echo '<a class="item' 
 <?php foreach ($flashes as [$k, $m]): ?><div class="flash <?= e($k) ?>"><?= e($m) ?></div><?php endforeach; ?>
 <?= $content ?>
 </main>
+<script src="/assets/app.js"></script>
 </body>
 </html>

@@ -1,0 +1,70 @@
+package main
+
+// Alles wat de host (rootless Podman + systemd --user) aanraakt loopt via deze functievariabelen.
+// dev.go (alleen met `-tags dev`) vervangt ze door lokale processen, zodat de agent zonder Podman
+// getest kan worden. De productie-binary bevat dev.go niet.
+
+import (
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+var (
+	// containerState geeft running / exited / stopped / absent.
+	containerState = podmanState
+
+	// unitCtl voert systemctl --user <action> <unit> uit (start, stop, restart, daemon-reload).
+	unitCtl = func(action, unit string) error {
+		if action == "daemon-reload" {
+			return systemctl("daemon-reload")
+		}
+		return systemctl(action, unit)
+	}
+
+	// containerExec voert een programma uit in een draaiende container, met stdin en env (K=V).
+	containerExec = func(container, stdin string, env []string, prog string, args ...string) (string, error) {
+		a := []string{"exec", "-i"}
+		for _, e := range env {
+			a = append(a, "-e", e)
+		}
+		a = append(a, container, prog)
+		return run(stdin, "podman", append(a, args...)...)
+	}
+
+	// stepRun draait een shell-script in een tijdelijke step-ca-container met het CA-volume.
+	stepRun = func(stdin string, shell string) (string, error) {
+		return run(stdin, "podman", "run", "--rm", "-i", "--network=none", "-v", "rzpki-ca:/home/step:Z",
+			"--entrypoint", "/bin/sh", stepImage, "-c", shell)
+	}
+
+	createCAVolume = func() { _, _ = run("", "podman", "volume", "create", "--ignore", "rzpki-ca") }
+
+	containerLogs = func(name string, lines int) (string, error) {
+		return run("", "podman", "logs", "--tail", strconv.Itoa(lines), name)
+	}
+
+	portalReloadCmd = func() error {
+		_, err := run("", "podman", "exec", "rzpki-portal", "apachectl", "-k", "graceful")
+		return err
+	}
+)
+
+func systemctl(args ...string) error {
+	_, err := run("", "systemctl", append([]string{"--user"}, args...)...)
+	return err
+}
+
+func podmanState(name string) string {
+	out, err := run("", "podman", "inspect", "--format", "{{.State.Status}}", name)
+	if err != nil {
+		// Quadlet draait containers met --rm: een gestopte container bestaat niet meer.
+		// Is de quadlet er wel, dan is hij geïnstalleerd maar uit.
+		if _, e := os.Stat(filepath.Join(quadletDir, name+".container")); e == nil {
+			return "stopped"
+		}
+		return "absent"
+	}
+	return strings.TrimSpace(out)
+}

@@ -32,3 +32,13 @@ function san_list(array $s): string
 {
     return e(implode(', ', array_merge($s['dns'] ?? [], $s['ip'] ?? [], $s['email'] ?? [])));
 }
+
+/** Invoer voor de root-sleutel: bestand kiezen of inhoud plakken. */
+function vault_key_fields(bool $required = false): void
+{
+    echo '<label>Root-sleutel <span class="hint">het .key-bestand dat je bij de installatie hebt bewaard (ML-KEM-1024 + X25519)</span></label>'
+        . '<input type="file" name="vault_key_file" accept=".key,.txt,.pem"' . '>'
+        . '<details><summary class="small">of plak de inhoud</summary><textarea name="vault_key" class="mono" rows="6" '
+        . 'placeholder="-----BEGIN RZPKI VAULT KEY-----"></textarea></details>'
+        . ($required ? '<p class="small mute">De sleutel gaat alleen in het geheugen naar de root-container en wordt nergens opgeslagen.</p>' : '');
+}

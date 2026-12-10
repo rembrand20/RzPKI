@@ -48,3 +48,14 @@ details{margin-top:12px}details summary{cursor:pointer;font-weight:600}
 .tab{display:none;border:1px solid var(--line);border-radius:0 7px 7px 7px;padding:4px 14px 14px;background:var(--bg)}
 #m-gen:checked~.tab-gen,#m-csr:checked~.tab-csr{display:block}
 .tab input,.tab select,.tab textarea{background:var(--card)}
+/* voortgang (root aan/uit) */
+.progress{height:14px;background:var(--line);border-radius:8px;overflow:hidden;margin:6px 0 4px}
+.progress .bar{height:100%;background:var(--brand);transition:width .5s ease;border-radius:8px}
+.progress .bar.ok{background:var(--ok)}.progress .bar.err{background:var(--err)}
+ol.steps{padding-left:22px;margin:12px 0}ol.steps li{margin:4px 0;color:var(--mute,#888)}
+ol.steps li.done{color:var(--ok)}ol.steps li.done::marker{content:"✓  "}
+ol.steps li.active{color:inherit;font-weight:600}ol.steps li.active::marker{content:"▶  "}
+ol.steps li.fail{color:var(--err);font-weight:600}ol.steps li.fail::marker{content:"✗  "}
+.card.inner{background:transparent;margin:12px 0}
+textarea.mono{font-family:var(--mono);font-size:12px}
+[hidden]{display:none!important}

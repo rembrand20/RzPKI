@@ -1,8 +1,18 @@
+# Stap 1: rzpki-vault bouwen (ML-KEM-1024 + X25519 uit de Go-standaardbibliotheek, Go >= 1.24)
+FROM docker.io/library/golang:1.24 AS vault
+WORKDIR /src
+COPY vault/ .
+RUN CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -ldflags "-s -w" -o /rzpki-vault .
+
+# Stap 2: de root CA zelf
 FROM quay.io/rockylinux/rockylinux:9-minimal
 RUN microdnf -y install openssl && microdnf clean all
 COPY rzpki-root /usr/local/bin/rzpki-root
-RUN chmod 755 /usr/local/bin/rzpki-root && mkdir -p /ca && chmod 700 /ca
-VOLUME /ca
+COPY --from=vault /rzpki-vault /usr/local/bin/rzpki-vault
+RUN chmod 755 /usr/local/bin/rzpki-root /usr/local/bin/rzpki-vault && mkdir -p /ca /vault && chmod 700 /ca /vault
+# /vault = persistent volume met ALLEEN het versleutelde archief en de publieke sleutel.
+# /ca    = tmpfs (in het geheugen) met de geopende root; verdwijnt bij het uitzetten.
+VOLUME /vault
 # De container doet niets zelf; de agent voert commando's uit via `podman exec`.
 # PID 1 moet op SIGTERM reageren, anders duurt elke 'stop' 10 seconden (daarna SIGKILL).
 CMD ["/bin/sh", "-c", "trap 'exit 0' TERM INT; sleep infinity & wait"]

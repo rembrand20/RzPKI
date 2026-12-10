@@ -249,6 +249,27 @@ function passphrase(bool $confirm = false): string
     }
     return $p;
 }
+/** Root-sleutel (vault-sleutel) uit een upload of geplakte tekst; leeg als niet opgegeven. */
+function vaultKey(bool $required = false): string
+{
+    $k = '';
+    $f = $_FILES['vault_key_file'] ?? null;
+    if ($f && !empty($f['tmp_name']) && is_uploaded_file($f['tmp_name'])) {
+        if ((int)$f['size'] > 8192) {
+            throw new HttpError(400, 'Dit is geen RzPKI root-sleutel (bestand te groot).');
+        }
+        $k = (string)file_get_contents($f['tmp_name']);
+    } elseif (is_string($_POST['vault_key'] ?? null)) {
+        $k = trim($_POST['vault_key']);
+    }
+    if ($k !== '' && !str_contains($k, '-----BEGIN RZPKI VAULT KEY-----')) {
+        throw new HttpError(400, 'Dit is geen RzPKI root-sleutel (verwacht een .key-bestand dat begint met "-----BEGIN RZPKI VAULT KEY-----").');
+    }
+    if ($required && $k === '') {
+        throw new HttpError(400, 'Kies het root-sleutelbestand (.key) of plak de inhoud.');
+    }
+    return $k;
+}
 route('POST', '/pki/root/install', function () {
     App::checkCsrf();
     App::require('admin');
@@ -259,13 +280,78 @@ route('POST', '/pki/root/install', function () {
         throw new HttpError(400, 'Bevestig dat de instellingen kloppen.');
     }
     Pki::installRoot(passphrase(true));
-    App::flash('Root CA aangemaakt en weer uitgezet. Bewaar de passphrase veilig: zonder passphrase is de root onbruikbaar.');
-    redirect('/pki');
+    App::flash('Root CA aangemaakt. Download nu de root-sleutel en controleer hem; pas daarna wordt de root versleuteld en uitgezet.', 'warn');
+    redirect('/pki/root/key');
+});
+// ---- root-sleutel (vault): eenmalig downloaden en controleren
+route('GET', '/pki/root/key', function () {
+    App::require('admin');
+    $st = App::agent()->status();
+    App::view('root_key', ['st' => $st, 'root' => $st['root'] ?? []]);
+});
+route('GET', '/pki/root/key/download', function () {
+    App::require('admin');
+    $k = App::agent()->call('root/pending-key');
+    App::audit('root_key_downloaded', $k['fingerprint']);
+    header('Cache-Control: no-store');
+    App::download($k['key'], 'rzpki-root-' . substr(str_replace('-', '', $k['fingerprint']), 0, 8) . '.key', 'application/x-pem-file');
+});
+route('POST', '/pki/root/newkey', function () {
+    App::checkCsrf();
+    App::require('admin');
+    $r = App::agent()->call('root/newkey', []);
+    App::audit('root_key_new', $r['fingerprint']);
+    App::flash('Nieuwe root-sleutel gemaakt. De oude sleutel blijft geldig tot je de nieuwe hebt gecontroleerd.', 'warn');
+    redirect('/pki/root/key');
+});
+route('POST', '/pki/root/verify', function () {
+    App::checkCsrf();
+    App::require('admin');
+    try {
+        $r = App::agent()->call('root/verify', ['vault_key' => vaultKey(true)]);
+    } catch (HttpError | \RuntimeException $e) {
+        App::flash('Controle mislukt: ' . $e->getMessage(), 'err');
+        redirect('/pki/root/key');
+    }
+    App::audit('root_key_verified', $r['vault']['fingerprint'] ?? '');
+    App::flash('Sleutel gecontroleerd en de root is versleuteld met ML-KEM-1024 + X25519. De root wordt nu uitgezet.');
+    $job = App::agent()->call('root/stop', []);
+    redirect('/pki/job/' . $job['job']);
+});
+// ---- root aan/uit (achtergrondtaak met voortgang)
+route('POST', '/pki/root/start', function () {
+    App::checkCsrf();
+    App::require('admin');
+    $vi = App::agent()->status()['root']['vault'] ?? [];
+    $legacy = !empty($vi['legacy']) && empty($vi['vault']);
+    $job = App::agent()->call('root/start', ['vault_key' => $legacy ? '' : vaultKey(true)]);
+    App::audit('root_start', $legacy ? 'migratie naar versleutelde root' : '');
+    redirect('/pki/job/' . $job['job'] . ($legacy ? '?next=/pki/root/key' : ''));
+});
+route('POST', '/pki/root/stop', function () {
+    App::checkCsrf();
+    App::require('admin');
+    $job = App::agent()->call('root/stop', []);
+    App::audit('root_stop');
+    redirect('/pki/job/' . $job['job']);
+});
+route('GET', '/pki/job/([0-9a-f]{16})', function (string $id) {
+    App::require('admin');
+    $next = $_GET['next'] ?? '/pki';
+    App::view('job', ['id' => $id, 'next' => preg_match('#^/pki(/[a-z/]*)?$#', $next) ? $next : '/pki']);
+});
+route('GET', '/pki/job/([0-9a-f]{16})/status', function (string $id) {
+    App::require('admin');
+    try {
+        App::json(App::agent()->call('jobs/' . $id, null, 10));
+    } catch (HttpError | \RuntimeException $e) {
+        App::json(['done' => true, 'error' => $e->getMessage(), 'percent' => 0, 'steps' => [], 'current' => 0], 200);
+    }
 });
 route('POST', '/pki/root/crl', function () {
     App::checkCsrf();
     App::require('admin');
-    Pki::renewRootCrl(passphrase());
+    Pki::renewRootCrl(passphrase(), vaultKey());
     App::flash('Root-CRL vernieuwd.');
     redirect('/pki');
 });
@@ -276,7 +362,7 @@ route('POST', '/pki/ca/install', function () {
     @set_time_limit(600);
     $steps = [];
     try {
-        Pki::installIntermediate($pass, function (string $s) use (&$steps) {
+        Pki::installIntermediate($pass, vaultKey(), function (string $s) use (&$steps) {
             $steps[] = $s;
         });
         App::flash('Intermediate CA geïnstalleerd en ACME is actief. Het portal gebruikt nu een eigen certificaat.');
@@ -285,12 +371,12 @@ route('POST', '/pki/ca/install', function () {
     }
     redirect('/pki');
 });
-route('POST', '/pki/control/(root|ca)/(start|stop|restart)', function (string $svc, string $action) {
+route('POST', '/pki/control/(ca)/(start|stop|restart)', function (string $svc, string $action) {
     App::checkCsrf();
     App::require('admin');
     App::agent()->call("control/$svc/$action", []);
     App::audit("control_$svc", $action);
-    App::flash(($svc === 'root' ? 'Root CA' : 'Intermediate CA') . ": $action uitgevoerd");
+    App::flash("Intermediate CA: $action uitgevoerd");
     redirect('/pki');
 });
 route('POST', '/pki/portal-cert', function () {
@@ -382,12 +468,21 @@ route('POST', '/request', function () {
         if ($kind === 'code') {
             $sans = ['dns' => [], 'ip' => [], 'email' => array_slice($sans['email'], 0, 1)];
         }
+        $pw = $_POST['key_password'] ?? '';
+        if (!is_string($pw) || strlen($pw) < 10) {
+            throw new HttpError(400, 'Kies een downloadwachtwoord van minimaal 10 tekens.');
+        }
+        if ($pw !== ($_POST['key_password2'] ?? '')) {
+            throw new HttpError(400, 'De downloadwachtwoorden komen niet overeen.');
+        }
         $key = Crypto::genKey(post('key_type', 'rsa3072'));
         $csr = Crypto::buildCsr($key, $cn, App::setting('org'), $sans);
         openssl_pkey_export($key, $keyPem);
-        $keyFile = bin2hex(random_bytes(12)) . '.key';
-        file_put_contents(App::$data . "/keys/$keyFile", $keyPem);
+        // Alleen versleuteld opslaan; het wachtwoord kent alleen de aanvrager.
+        $keyFile = bin2hex(random_bytes(12)) . '.enc';
+        file_put_contents(App::$data . "/keys/$keyFile", Crypto::sealKey($keyPem, $pw));
         chmod(App::$data . "/keys/$keyFile", 0600);
+        sodium_memzero($keyPem);
     }
     $id = Requests::create($kind, $csr, $keyFile, $u['username'], 'portal', post('note'));
     App::flash("Aanvraag #$id ingediend. Een goedkeurder moet hem nog goedkeuren.");
@@ -412,49 +507,84 @@ function ownRequest(int $id, bool $ownerOnly = false): array
 }
 route('GET', '/requests/(\d+)', function (string $id) {
     $r = ownRequest((int)$id);
-    $hasKey = $r['key_file'] && is_file(App::$data . '/keys/' . $r['key_file']);
+    $hasKey = $r['key_file'] && is_file(App::$data . '/keys/' . basename($r['key_file']));
     App::view('request_detail', ['r' => $r, 'hasKey' => $hasKey,
         'info' => $r['cert_pem'] ? Crypto::certInfo($r['cert_pem']) : null]);
 });
-route('GET', '/requests/(\d+)/(cert|fullchain|key)', function (string $id, string $what) {
-    $r = ownRequest((int)$id, $what === 'key');
+route('GET', '/requests/(\d+)/(cert|fullchain)', function (string $id, string $what) {
+    $r = ownRequest((int)$id);
     $name = preg_replace('/[^A-Za-z0-9._-]/', '_', $r['cn']);
-    if ($what === 'key') {
-        $f = App::$data . '/keys/' . $r['key_file'];
-        if (!$r['key_file'] || !is_file($f)) {
-            throw new HttpError(404, 'Sleutel niet (meer) beschikbaar');
-        }
-        App::audit('key_downloaded', "#$id");
-        App::download((string)file_get_contents($f), "$name.key", 'application/x-pem-file');
-    }
     if ($r['status'] !== 'issued') {
         throw new HttpError(409, 'Nog niet uitgegeven');
     }
     App::download($what === 'cert' ? $r['cert_pem'] : Requests::fullchain($r),
         $name . ($what === 'cert' ? '.pem' : '-fullchain.pem'), 'application/x-pem-file');
 });
-route('POST', '/requests/(\d+)/pfx', function (string $id) {
+/**
+ * Eenmalige download van certificaat + privésleutel (PFX of ZIP met PEM-bestanden).
+ * De sleutel wordt ontsleuteld met het downloadwachtwoord en daarna direct van de server gewist.
+ */
+route('POST', '/requests/(\d+)/download', function (string $id) {
     App::checkCsrf();
     $r = ownRequest((int)$id, true);
-    if ($r['status'] !== 'issued' || !$r['key_file']) {
-        throw new HttpError(409, 'Geen certificaat of sleutel beschikbaar');
+    if ($r['status'] !== 'issued' || !$r['key_file'] || !is_file(App::$data . '/keys/' . basename($r['key_file']))) {
+        throw new HttpError(409, 'Er is geen privésleutel (meer) om te downloaden.');
     }
-    $pw = $_POST['password'] ?? '';
-    if (!is_string($pw) || strlen($pw) < 8) {
-        App::flash('PFX-wachtwoord minimaal 8 tekens', 'err');
+    if (!isset($_POST['confirm_once'])) {
+        App::flash('Bevestig dat je begrijpt dat de sleutel maar één keer te downloaden is.', 'err');
         redirect("/requests/$id");
     }
-    $key = (string)file_get_contents(App::$data . '/keys/' . $r['key_file']);
-    $pfx = Crypto::pfx($r['cert_pem'], $key, Crypto::splitPems($r['chain_pem'] . Pki::publicFile('root.crt.pem')), $pw, $r['cn']);
-    App::audit('pfx_downloaded', "#$id");
-    App::download($pfx, preg_replace('/[^A-Za-z0-9._-]/', '_', $r['cn']) . '.pfx', 'application/x-pkcs12');
+    $pw = $_POST['key_password'] ?? '';
+    $keyPem = is_string($pw) ? Crypto::openKey((string)file_get_contents(App::$data . '/keys/' . basename($r['key_file'])), $pw) : null;
+    if ($keyPem === null) {
+        App::audit('key_download_failed', "#$id onjuist wachtwoord");
+        App::flash('Onjuist downloadwachtwoord. De sleutel is niet gewist; probeer het opnieuw.', 'err');
+        redirect("/requests/$id");
+    }
+    $chain = isset($_POST['chain']);
+    $ica = (string)Pki::publicFile('intermediate.crt.pem');
+    $root = (string)Pki::publicFile('root.crt.pem');
+    $cert = trim($r['cert_pem']) . "\n";
+    $name = preg_replace('/[^A-Za-z0-9._-]/', '_', $r['cn']);
+    if (post('format') === 'pem') {
+        $files = ["$name.key" => $keyPem, "$name.crt" => $cert];
+        if ($chain) {
+            $files += [
+                "$name.fullchain.pem" => $cert . trim($ica) . "\n",
+                "$name.chain.pem" => trim($ica) . "\n" . trim($root) . "\n",
+                "$name.bundle.pem" => trim($keyPem) . "\n" . $cert . trim($ica) . "\n" . trim($root) . "\n",
+                'rzpki-root.crt' => trim($root) . "\n",
+            ];
+        }
+        $files['LEESMIJ.txt'] = "RzPKI - $name (aanvraag #$id)\r\n\r\n"
+            . "$name.key            privesleutel (onversleuteld!) - bewaar veilig, chmod 600\r\n"
+            . "$name.crt            certificaat\r\n"
+            . ($chain ? "$name.fullchain.pem  certificaat + intermediate (nginx, Home Assistant, Caddy)\r\n"
+                . "$name.chain.pem      intermediate + root\r\n"
+                . "$name.bundle.pem     sleutel + certificaat + intermediate + root\r\n"
+                . "rzpki-root.crt       root CA (in de trust store zetten)\r\n" : '')
+            . "\r\nDe privesleutel staat niet meer op de RzPKI-server en is niet opnieuw te downloaden.\r\n";
+        $body = Crypto::zip($files);
+        $fn = "$name.zip";
+        $mime = 'application/zip';
+    } else {
+        // PFX: AES-256 + SHA-256 (Windows Server 2019 / Windows 10 1709 en nieuwer), zelfde wachtwoord
+        $body = Crypto::pfx($r['cert_pem'], $keyPem, $chain ? [trim($ica) . "\n", trim($root) . "\n"] : [], $pw, $r['cn']);
+        $fn = "$name.pfx";
+        $mime = 'application/x-pkcs12';
+    }
+    sodium_memzero($keyPem);
+    Requests::deleteKey($r);
+    App::$db->prepare('UPDATE requests SET key_downloaded_at = ? WHERE id = ?')->execute([time(), (int)$id]);
+    App::audit('key_downloaded', "#$id " . (post('format') === 'pem' ? 'zip' : 'pfx') . ($chain ? ' met chain' : '') . ' - sleutel van server gewist');
+    header('Cache-Control: no-store');
+    App::download($body, $fn, $mime);
 });
 route('POST', '/requests/(\d+)/delete-key', function (string $id) {
     App::checkCsrf();
     $r = ownRequest((int)$id, true);
     if ($r['key_file']) {
-        @unlink(App::$data . '/keys/' . $r['key_file']);
-        App::$db->prepare('UPDATE requests SET key_file = NULL WHERE id = ?')->execute([(int)$id]);
+        Requests::deleteKey($r);
         App::audit('key_deleted', "#$id");
         App::flash('Privésleutel van de server verwijderd.');
     }
@@ -465,6 +595,7 @@ route('POST', '/requests/(\d+)/cancel', function (string $id) {
     $r = ownRequest((int)$id);
     if ($r['status'] === 'pending') {
         App::$db->prepare("UPDATE requests SET status = 'canceled' WHERE id = ?")->execute([(int)$id]);
+        Requests::deleteKey($r);
         App::audit('request_canceled', "#$id");
     }
     redirect("/requests/$id");

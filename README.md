@@ -46,14 +46,39 @@ Daarna verder in de browser:
 1. Open `https://<ip>/`. Je krijgt eenmalig een waarschuwing voor het tijdelijke self-signed certificaat. Maak het **beheerdersaccount** aan.
 2. Ga naar **Instellingen** en vul de FQDN, organisatie, namen, sleuteltypes en geldigheidsduur in.
 3. Ga naar **PKI** en kies **Root CA installeren**. Kies een sterke passphrase (minimaal 12 tekens). Deze wordt **nergens opgeslagen**; zonder passphrase kun je niets meer met de root.
-4. Kies op dezelfde pagina **Intermediate installeren** en voer de root-passphrase in. Het portal doet dan achter elkaar:
+   Daarna krijg je **eenmalig** de post-quantum vault-sleutel (`rzpki-root-XXXXXXXX.key`) te downloaden. Bewaar die buiten de server, bijvoorbeeld in je wachtwoordkluis of op een USB-stick. Upload hem daarna ter controle; pas dan versleutelt het portal de root en zet hem uit (met voortgangsbalk).
+4. Kies op dezelfde pagina **Intermediate installeren** en voer de root-passphrase in, plus de vault-sleutel. Het portal doet dan achter elkaar:
    1. sleutel en CSR maken in de CA-container
-   2. root kort aanzetten, laten tekenen en weer uitzetten
+   2. root kort ontsleutelen, laten tekenen, weer versleutelen en uitzetten
    3. step-ca starten met ACME en de provisioners
    4. zichzelf een echt TLS-certificaat geven
 5. Installeer het root-certificaat op je apparaten. De pagina **ACME & CLI** heeft de commando's daarvoor.
 
 Bijwerken: `cd /opt/rzpki && sudo git pull && sudo ./install.sh --update`. Je data blijft daarbij staan.
+
+> **Bijwerken vanaf een versie zonder vault:** de root staat dan nog onversleuteld op het volume. Kies op **PKI** de knop **Root versleutelen**, download de nieuwe sleutel en upload hem ter controle. Privésleutels die het portal eerder onversleuteld opsloeg, worden bij de update gewist; download ze vóór het bijwerken als je ze nog nodig hebt.
+
+## Offline root: post-quantum versleuteld
+
+- Als de root **uit** staat, bevat het `rzpki-root`-volume alleen `root.vault` (versleuteld archief) en `vault.pub` (publieke sleutel).
+- De versleuteling is **hybride**: ML-KEM-1024 (FIPS 203, post-quantum) + X25519. Beide gedeelde geheimen gaan door HKDF-SHA256 naar een AES-256-GCM-sleutel. Een aanvaller moet dus **beide** breken.
+- De **privé vault-sleutel** wordt niet op de server opgeslagen. Je krijgt hem eenmalig als download.
+- Bij **Aanzetten** upload of plak je de sleutel. De root wordt dan uitgepakt in een `tmpfs` (alleen RAM) in de container.
+- Bij **Uitzetten** wordt de root opnieuw versleuteld (daarvoor is alleen de publieke sleutel nodig). Het archief wordt gecontroleerd, daarna stopt de container en verdwijnt het RAM.
+- Voor tekenen (intermediate) en de root-CRL heb je de vault-sleutel nodig als de root uit staat. De root gaat dan kort aan en daarna weer dicht.
+- **Sleutel vervangen** (als de root aan staat) maakt een nieuw sleutelpaar. De oude sleutel werkt niet meer zodra je de nieuwe hebt gecontroleerd.
+- Een **nieuwe root** krijgt altijd een nieuwe sleutel.
+- De root-**passphrase** blijft daarnaast gewoon bestaan: twee losse factoren.
+
+## Privésleutels uit het portal: eenmalig downloaden
+
+- Kies je bij een aanvraag **Sleutel door portal laten maken**, dan geef je een wachtwoord op (minimaal 10 tekens).
+- De sleutel staat tot de download alleen versleuteld op de server, met Argon2id + XSalsa20-Poly1305 onder dat wachtwoord.
+- Na goedkeuring download je hem **één keer**:
+  - als **PFX** (AES-256/SHA-256, Windows Server 2019+), met hetzelfde wachtwoord;
+  - of als **PEM-zip**.
+- Met het vinkje **Volledige keten** komen het intermediate- en root-certificaat erbij (PFX), of `fullchain.pem`, `chain.pem` en `bundle.pem` (zip).
+- Direct na de download wordt de sleutel van de server gewist. Een tweede download kan niet.
 
 ## Certificaten krijgen
 
@@ -114,24 +139,26 @@ Het vier-ogenprincipe (niet je eigen aanvraag goedkeuren) zet je aan of uit onde
 
 ## Beveiliging, eerlijk beschreven
 
-- **Root "logisch offline".** De root-container heeft `Network=none`, een read-only rootfs en staat standaard uit. De sleutel is AES-256-versleuteld met jouw passphrase, die alleen tijdens een actie via stdin de container in gaat. De sleutel staat wel op dezelfde host als het online portal, en dat is zwakker dan een fysiek gescheiden root. Extra encryptie (bijv. LUKS of een aparte disk voor het root-volume) staat als vervolgstap gepland.
+- **Root "logisch offline".** De root-container heeft `Network=none`, een read-only rootfs en staat standaard uit. Uit staat de root alleen post-quantum versleuteld op schijf; de vault-sleutel staat niet op de server. De root-sleutel is daarnaast AES-256-versleuteld met jouw passphrase. Terwijl de root **aan** staat, staat hij ontsleuteld in RAM op dezelfde host als het online portal: zet hem dus alleen aan als je hem nodig hebt.
 - **De agent** voert alleen vaste acties uit. Er is geen "voer willekeurig commando uit", en hij is alleen bereikbaar via een socket in de home-map van `rzpki` (0700) die in de portal-container gemount is. De portal-container draait met `SecurityLabelDisable` (SELinux-label uit), zodat hij die host-socket kan gebruiken.
 - **De intermediate-sleutel** staat onversleuteld in het `rzpki-ca`-volume. Zo kan step-ca zonder interactie herstarten.
-- **Privésleutels die het portal maakt** staan op het portal-volume tot je ze verwijdert. Er is een knop om dat te doen na het downloaden. Wie het veiligst wil werken, gebruikt een eigen CSR of de CLI: dan verlaat de sleutel de server nooit.
+- **Privésleutels die het portal maakt** staan tot de eenmalige download alleen versleuteld (met jouw wachtwoord) op het portal-volume, en worden daarna gewist. Wie het veiligst wil werken, gebruikt een eigen CSR of de CLI: dan komt de sleutel nooit op de server.
 - **API-tokens** worden alleen als SHA-256-hash opgeslagen.
 - **Gebruikerswachtwoorden** worden gehasht met bcrypt/argon2 (PHP `password_hash`).
 
 ## Onderhoud
 
-- **Root-CRL**: deze is standaard 180 dagen geldig. Het dashboard waarschuwt 30 dagen van tevoren. Vernieuwen gaat via **PKI → Root-CRL vernieuwen** met de passphrase.
-- **Backup**: `sudo /opt/rzpki/deploy/rzpki-backup.sh /mnt/backup`. Dit maakt een backup van de volumes, een MariaDB-dump en de config. De backup bevat sleutels, dus versleutel hem en bewaar hem buiten de VM, bijvoorbeeld op TrueNAS.
+- **Root-CRL**: deze is standaard 180 dagen geldig. Het dashboard waarschuwt 30 dagen van tevoren. Vernieuwen gaat via **PKI → Root-CRL vernieuwen** met de passphrase (en de vault-sleutel als de root uit staat).
+- **Backup**: `sudo /opt/rzpki/deploy/rzpki-backup.sh /mnt/backup`. Dit maakt een backup van de volumes, een MariaDB-dump en de config. De root zit er alleen versleuteld in; bewaar de vault-sleutel apart van de backup. De intermediate-sleutel staat er wel onversleuteld in, dus versleutel de backup en bewaar hem buiten de VM, bijvoorbeeld op TrueNAS.
 - **Logs**: via **PKI → logs** in het portal, of op de host met `sudo -iu rzpki` en dan `podman logs rzpki-ca` of `journalctl --user -u rzpki-agent`.
 
 ## Ontwikkelen en testen
 
-`dev/fake-agent.py` spreekt hetzelfde protocol als de agent, maar draait het root-script en step-ca lokaal, zonder Podman. Daarmee is de volledige flow end-to-end getest tegen de echte step-ca 0.28 en MariaDB:
+De agent heeft een ontwikkel-build zonder Podman en systemd: `go build -tags dev`. Die draait `rzpki-root`, `rzpki-vault` en step-ca als lokale processen; de mappen geef je op met `RZPKI_DEV`, `RZPKI_DEV_BIN` en `RZPKI_DEV_DB`. De productie-binary bevat deze code niet. Daarmee is de volledige flow end-to-end getest tegen de echte step-ca 0.28 en MariaDB:
 
 - root installeren (inclusief foute passphrase)
+- vault: sleutel downloaden en controleren, uit- en aanzetten met voortgangsbalk, foute of gemanipuleerde sleutel geweigerd, sleutel vervangen, migratie van een onversleutelde root
+- eenmalige sleuteldownload als PFX en PEM-zip, met en zonder keten
 - intermediate installeren
 - webcertificaat met SAN en PFX
 - code signing
@@ -143,7 +170,7 @@ Het vier-ogenprincipe (niet je eigen aanvraag goedkeuren) zet je aan of uit onde
 - rollen en rechten
 
 **Nog niet getest op een echte Rocky-host:**
-- `install.sh`, de Quadlets en de agent in combinatie met echte Podman
+- `install.sh`, de Quadlets en de agent in combinatie met echte Podman (o.a. de `tmpfs` van de root en de multi-stage image-build)
 - de Windows `certreq`-route van de CLI
 
 Meld problemen gerust.
@@ -154,8 +181,8 @@ Meld problemen gerust.
 install.sh                 installatie op de host
 agent/                     rzpki-agent (Go, alleen stdlib)
 cli/                       rzpki CLI (Go, alleen stdlib)
-containers/root/           root CA-image (Rocky minimal + OpenSSL + rzpki-root)
+containers/root/           root CA-image (Rocky minimal + OpenSSL + rzpki-root + rzpki-vault)
+containers/root/vault/     rzpki-vault: ML-KEM-1024 + X25519 versleuteling van de root (Go)
 containers/portal/         portal-image (PHP 8.3 + Apache)
 deploy/                    Quadlets, agent-service, backup-script
-dev/fake-agent.py          test-agent zonder Podman
 ```

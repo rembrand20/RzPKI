@@ -8,7 +8,10 @@
   <?php if ($r['note']): ?><dt>Notitie</dt><dd><?= e($r['note']) ?></dd><?php endif; ?>
   <?php if ($r['decided_by']): ?><dt>Beoordeeld</dt><dd><?= e($r['decided_by']) ?> op <?= fmt_ts((int)$r['decided_at']) ?></dd><?php endif; ?>
   <?php if ($r['error']): ?><dt>Melding</dt><dd class="err-c"><?= e($r['error']) ?></dd><?php endif; ?>
-  <dt>Sleutel</dt><dd><?= $r['key_file'] ? ($hasKey ? 'door portal gemaakt, staat op de server' : 'verwijderd') : 'eigen CSR — sleutel staat bij de aanvrager' ?></dd>
+  <dt>Sleutel</dt><dd><?php if ($hasKey): ?>door portal gemaakt — staat versleuteld op de server tot de eenmalige download
+    <?php elseif (!empty($r['key_downloaded_at'])): ?><span class="pill p-ok">gedownload</span> op <?= fmt_ts((int)$r['key_downloaded_at']) ?> en van de server gewist
+    <?php elseif ($r['source'] === 'portal' && $r['csr'] && !$r['key_file']): ?>niet (meer) op de server
+    <?php else: ?>eigen CSR — sleutel staat bij de aanvrager<?php endif; ?></dd>
 </dl>
 <?php if ($r['status'] === 'pending'): ?>
   <div class="actions">
@@ -28,15 +31,30 @@
   <div class="actions">
     <a class="btn" href="/requests/<?= (int)$r['id'] ?>/cert">Certificaat (PEM)</a>
     <a class="btn" href="/requests/<?= (int)$r['id'] ?>/fullchain">Fullchain (PEM)</a>
-    <?php if ($hasKey && $own): ?><a class="btn" href="/requests/<?= (int)$r['id'] ?>/key">Privésleutel (PEM)</a><?php endif; ?>
   </div>
+  <?php if (!empty($r['key_downloaded_at'])): ?>
+  <div class="flash warn">De privésleutel is op <?= fmt_ts((int)$r['key_downloaded_at']) ?> gedownload en daarna van de server gewist.
+    Hij is <b>niet opnieuw te downloaden</b>. Controleer dat je het bestand veilig hebt opgeslagen. Kwijt? Trek dit certificaat in en vraag een nieuw aan.</div>
+  <?php endif; ?>
   <?php if ($hasKey && $own): ?>
-  <h3>PFX (Windows / IIS / PowerShell)</h3>
-  <form method="post" action="/requests/<?= (int)$r['id'] ?>/pfx" class="row end"><?= csrf_field() ?>
-    <div><label>Wachtwoord voor de PFX</label><input type="password" name="password" minlength="8" required autocomplete="new-password"></div>
-    <div><button class="primary">PFX downloaden</button></div></form>
+  <h3>Sleutel + certificaat downloaden (eenmalig)</h3>
+  <div class="flash err"><b>Let op: dit kan maar één keer.</b> Direct na het downloaden wordt de privésleutel van de server gewist.
+    Sla het bestand meteen op een veilige plek op (bijv. je wachtwoordkluis of de doelserver).</div>
+  <form method="post" action="/requests/<?= (int)$r['id'] ?>/download" data-reload-after-submit><?= csrf_field() ?>
+    <div class="row">
+      <div><label>Formaat</label><div class="radio">
+        <label><input type="radio" name="format" value="pfx" checked> PFX / PKCS#12 <span class="hint">Windows, IIS, PowerShell (Server 2019+)</span></label>
+        <label><input type="radio" name="format" value="pem"> ZIP met PEM-bestanden <span class="hint">Linux, nginx, Home Assistant</span></label>
+      </div></div>
+      <div><label>Downloadwachtwoord <span class="hint">gekozen bij de aanvraag; ook het PFX-wachtwoord</span></label>
+        <input type="password" name="key_password" required autocomplete="off"></div>
+    </div>
+    <label class="check"><input type="checkbox" name="chain" checked> Chain toevoegen (intermediate + root CA)</label>
+    <label class="check"><input type="checkbox" name="confirm_once" required> Ik begrijp dat de privésleutel hierna niet opnieuw te downloaden is</label>
+    <div class="actions"><button class="primary">Eenmalig downloaden</button></div>
+  </form>
   <form method="post" action="/requests/<?= (int)$r['id'] ?>/delete-key" class="actions"><?= csrf_field() ?>
-    <button class="sm danger">Privésleutel van server verwijderen</button> <span class="small mute">Doe dit nadat je hem veilig hebt geïnstalleerd.</span></form>
+    <button class="sm danger">Sleutel wissen zonder downloaden</button> <span class="small mute">Bijv. als je het wachtwoord kwijt bent.</span></form>
   <?php endif; ?>
   <?php if ($r['kind'] === 'code'): ?>
   <h3>PowerShell-scripts ondertekenen</h3>

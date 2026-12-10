@@ -106,6 +106,11 @@ for t in linux/amd64 linux/arm64 windows/amd64; do
 done
 chown -R "$SVC_USER:$SVC_USER" "$DL"; chmod 644 "$DL"/*
 
+if [[ $UPDATE -eq 1 ]]; then
+  # Een draaiende root (oude versie) eerst stoppen; het nieuwe image bevat rzpki-vault.
+  as_user systemctl --user stop rzpki-root.service 2>/dev/null || true
+fi
+
 say "Container-images bouwen en ophalen (duurt een paar minuten)"
 rm -rf /tmp/rzpki-build; cp -r "$REPO/containers" /tmp/rzpki-build && chown -R "$SVC_USER:$SVC_USER" /tmp/rzpki-build
 as_user podman build -q -t localhost/rzpki-portal:latest /tmp/rzpki-build/portal

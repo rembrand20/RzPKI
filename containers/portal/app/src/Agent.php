@@ -41,7 +41,11 @@ final class Agent
         if (!is_array($j)) {
             throw new \RuntimeException('Onverwacht antwoord van agent');
         }
-        if ($code >= 400) {
+        if ($code >= 400 && $code < 500) {
+            // validatie- of statusfout van de agent: netjes aan de gebruiker tonen
+            throw new HttpError($code === 409 ? 409 : 400, (string)($j['error'] ?? "Agent gaf HTTP $code"));
+        }
+        if ($code >= 500) {
             throw new \RuntimeException($j['error'] ?? "Agent gaf HTTP $code");
         }
         return $j;

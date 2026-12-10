@@ -22,7 +22,13 @@
       </div>
       <label>SAN's <span class="hint">DNS-namen, IP-adressen en/of e-mail, gescheiden door komma of spatie. Web: leeg = CN. Code signing: alleen e-mail (optioneel).</span></label>
       <input type="text" name="sans" placeholder="nas.thuis.example.nl, truenas.thuis.example.nl, 192.168.2.10">
-      <p class="small mute">De privésleutel wordt op het portal bewaard (alleen leesbaar voor jou en beheerders) tot je hem downloadt (als PFX of PEM) en kan daarna verwijderd worden.</p>
+      <div class="row">
+        <div><label>Downloadwachtwoord <span class="hint">min. 10 tekens</span></label><input type="password" name="key_password" minlength="10" autocomplete="new-password"></div>
+        <div><label>Herhaal wachtwoord</label><input type="password" name="key_password2" minlength="10" autocomplete="new-password"></div>
+      </div>
+      <p class="small mute">De privésleutel wordt direct versleuteld met dit wachtwoord (Argon2id); RzPKI bewaart het wachtwoord niet.
+        Na goedkeuring download je sleutel + certificaat <b>één keer</b> als PFX of ZIP (met dit wachtwoord); daarna wordt de sleutel van de server gewist.
+        Ben je het wachtwoord kwijt, dan moet je een nieuwe aanvraag doen.</p>
     </div>
     <div class="tab tab-csr">
       <label>CSR (PEM)</label><textarea name="csr" placeholder="-----BEGIN CERTIFICATE REQUEST-----"></textarea>

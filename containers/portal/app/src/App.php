@@ -61,6 +61,30 @@ final class App
         foreach ($stmts as $s) {
             self::$db->exec($s);
         }
+        try { // kolom toegevoegd in een latere versie
+            self::$db->exec('ALTER TABLE requests ADD COLUMN key_downloaded_at INT');
+        } catch (\PDOException) {
+            // bestaat al
+        }
+        self::removePlainKeys();
+    }
+
+    /**
+     * Oudere versies bewaarden privésleutels onversleuteld (keys/*.key). Die worden eenmalig
+     * gewist; nieuwe sleutels staan alleen versleuteld met het wachtwoord van de aanvrager.
+     */
+    private static function removePlainKeys(): void
+    {
+        $old = glob(self::$data . '/keys/*.key') ?: [];
+        if (!$old) {
+            return;
+        }
+        foreach ($old as $f) {
+            file_put_contents($f, str_repeat("\0", (int)filesize($f)));
+            unlink($f);
+        }
+        self::$db->exec("UPDATE requests SET key_file = NULL WHERE key_file LIKE '%.key'");
+        self::audit('plain_keys_removed', count($old) . ' onversleutelde privésleutel(s) van de server gewist', 'system');
     }
 
     // ------------------------------------------------------------ settings

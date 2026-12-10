@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # RzPKI Root CA - draait in de container rzpki-root (--network=none).
 # Wordt aangestuurd door de host-agent via `podman exec -i rzpki-root rzpki-root <cmd>`.
+# Werkt op de geopende root in $RZPKI_CA_DIR; versleutelen/ontsleutelen doet rzpki-vault.
 #
 #   init            stdin: passphrase           stdout: root-cert (PEM)
 #   sign            stdin: passphrase + CSR     stdout: intermediate-cert (PEM)
@@ -14,7 +15,8 @@
 # init vastgelegd in /ca/config.env.
 set -euo pipefail
 umask 077
-CA="${RZPKI_CA_DIR:-/ca}"
+CA="${RZPKI_CA_DIR:-/ca}"          # tmpfs: de geopende root (zie rzpki-vault)
+VAULT="${RZPKI_VAULT_DIR:-/vault}" # persistent: alleen versleuteld archief
 CNF=$CA/openssl.cnf
 KEY=$CA/private/root.key.pem
 CRT=$CA/certs/root.crt.pem
@@ -132,6 +134,7 @@ cmd="${1:-}"
 case "$cmd" in
   init)
     [[ -f $KEY ]] && die "Root bestaat al"
+    [[ -f $VAULT/root.vault || -f $VAULT/private/root.key.pem ]] && die "Er bestaat al een (versleutelde) root in de vault"
     load_cfg; validate; read_pass
     mkdir -p $CA/{certs,newcerts,private}; chmod 700 $CA/private
     : > $CA/index.txt; openssl rand -hex 16 > $CA/serial; echo 1000 > $CA/crlnumber

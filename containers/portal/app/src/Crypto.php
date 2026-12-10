@@ -162,6 +162,59 @@ final class Crypto
         return $out;
     }
 
+    /**
+     * Versleutel een privésleutel met het wachtwoord van de aanvrager (Argon2id + XSalsa20-Poly1305).
+     * Het wachtwoord wordt nergens bewaard; zonder wachtwoord is de sleutel onleesbaar.
+     */
+    public static function sealKey(string $keyPem, string $password): string
+    {
+        $salt = random_bytes(SODIUM_CRYPTO_PWHASH_SALTBYTES);
+        $k = sodium_crypto_pwhash(SODIUM_CRYPTO_SECRETBOX_KEYBYTES, $password, $salt,
+            SODIUM_CRYPTO_PWHASH_OPSLIMIT_MODERATE, SODIUM_CRYPTO_PWHASH_MEMLIMIT_INTERACTIVE * 2,
+            SODIUM_CRYPTO_PWHASH_ALG_ARGON2ID13);
+        $nonce = random_bytes(SODIUM_CRYPTO_SECRETBOX_NONCEBYTES);
+        $ct = sodium_crypto_secretbox($keyPem, $nonce, $k);
+        sodium_memzero($k);
+        return json_encode(['v' => 1, 'kdf' => 'argon2id', 'ops' => SODIUM_CRYPTO_PWHASH_OPSLIMIT_MODERATE,
+            'mem' => SODIUM_CRYPTO_PWHASH_MEMLIMIT_INTERACTIVE * 2, 'salt' => base64_encode($salt),
+            'nonce' => base64_encode($nonce), 'ct' => base64_encode($ct)]);
+    }
+
+    /** @return string|null de sleutel (PEM), of null bij een verkeerd wachtwoord */
+    public static function openKey(string $blob, string $password): ?string
+    {
+        $j = json_decode($blob, true);
+        if (!is_array($j) || ($j['v'] ?? 0) !== 1) {
+            throw new \RuntimeException('Versleutelde sleutel is beschadigd');
+        }
+        $k = sodium_crypto_pwhash(SODIUM_CRYPTO_SECRETBOX_KEYBYTES, $password, base64_decode($j['salt']),
+            (int)$j['ops'], (int)$j['mem'], SODIUM_CRYPTO_PWHASH_ALG_ARGON2ID13);
+        $pem = sodium_crypto_secretbox_open(base64_decode($j['ct']), base64_decode($j['nonce']), $k);
+        sodium_memzero($k);
+        return $pem === false ? null : $pem;
+    }
+
+    /** Minimale ZIP (zonder compressie) zodat er geen zip-extensie nodig is. @param array<string,string> $files */
+    public static function zip(array $files): string
+    {
+        $out = '';
+        $central = '';
+        $t = getdate();
+        $dosTime = ($t['hours'] << 11) | ($t['minutes'] << 5) | intdiv($t['seconds'], 2);
+        $dosDate = (($t['year'] - 1980) << 9) | ($t['mon'] << 5) | $t['mday'];
+        foreach ($files as $name => $data) {
+            $crc = crc32($data);
+            $len = strlen($data);
+            $offset = strlen($out);
+            $out .= pack('VvvvvvVVVvv', 0x04034b50, 20, 0x0800, 0, $dosTime, $dosDate, $crc, $len, $len, strlen($name), 0)
+                . $name . $data;
+            $central .= pack('VvvvvvvVVVvvvvvVV', 0x02014b50, 0x0314, 20, 0x0800, 0, $dosTime, $dosDate, $crc, $len, $len,
+                strlen($name), 0, 0, 0, 0, 0o100600 << 16, $offset) . $name;
+        }
+        return $out . $central . pack('VvvvvVVv', 0x06054b50, 0, 0, count($files), count($files), strlen($central),
+            strlen($out), 0);
+    }
+
     /** Decimaal (step-ca DB-sleutel) -> hex, zonder bcmath/gmp. */
     public static function decToHex(string $dec): string
     {

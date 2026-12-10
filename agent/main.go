@@ -8,6 +8,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -20,7 +21,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -89,24 +89,6 @@ func redact(a []string) []string {
 	return r
 }
 
-func systemctl(args ...string) error {
-	_, err := run("", "systemctl", append([]string{"--user"}, args...)...)
-	return err
-}
-
-func containerState(name string) string {
-	out, err := run("", "podman", "inspect", "--format", "{{.State.Status}}", name)
-	if err != nil {
-		// Quadlet draait containers met --rm: een gestopte container bestaat niet meer.
-		// Is de quadlet er wel, dan is hij geïnstalleerd maar uit.
-		if _, e := os.Stat(filepath.Join(quadletDir, name+".container")); e == nil {
-			return "stopped"
-		}
-		return "absent"
-	}
-	return strings.TrimSpace(out)
-}
-
 func writeFile(path, content string, perm os.FileMode) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
@@ -127,21 +109,6 @@ func parseCert(p string) (*x509.Certificate, error) {
 }
 
 // ------------------------------------------------------------------ quadlets
-const rootQuadlet = `# Beheerd door rzpki-agent - root CA (offline: geen netwerk, standaard uit)
-[Unit]
-Description=RzPKI offline root CA
-
-[Container]
-Image=%s
-ContainerName=rzpki-root
-Network=none
-Volume=rzpki-root:/ca:Z
-NoNewPrivileges=true
-DropCapability=ALL
-ReadOnly=true
-Tmpfs=/tmp
-`
-
 const caQuadlet = `# Beheerd door rzpki-agent - intermediate CA (step-ca)
 [Unit]
 Description=RzPKI intermediate CA (step-ca)
@@ -166,208 +133,6 @@ RestartSec=5
 WantedBy=default.target
 `
 
-func ensureRootQuadlet() error {
-	if err := writeFile(filepath.Join(quadletDir, "rzpki-root.container"), fmt.Sprintf(rootQuadlet, rootImage), 0o644); err != nil {
-		return err
-	}
-	return systemctl("daemon-reload")
-}
-
-// ------------------------------------------------------------------ root
-var (
-	nameRe = regexp.MustCompile(`^[A-Za-z0-9 .()_-]{1,64}$`)
-	urlRe  = regexp.MustCompile(`^https?://[A-Za-z0-9.:-]+$`)
-	ncRe   = regexp.MustCompile(`^[A-Za-z0-9.,:;/_-]*$`)
-	hexRe  = regexp.MustCompile(`^[0-9A-Fa-f]{1,64}$`)
-	fqdnRe = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$`)
-)
-
-type rootParams struct {
-	Passphrase       string `json:"passphrase"`
-	CN               string `json:"cn"`
-	O                string `json:"o"`
-	C                string `json:"c"`
-	Days             int    `json:"days"`
-	KeyType          string `json:"key_type"`
-	IntermediateDays int    `json:"intermediate_days"`
-	CRLDays          int    `json:"crl_days"`
-	PublishBaseURL   string `json:"publish_base_url"`
-	NameConstraints  string `json:"name_constraints"`
-	CSR              string `json:"csr"`
-	Serial           string `json:"serial"`
-}
-
-func (p rootParams) envArgs() ([]string, error) {
-	var a []string
-	add := func(k, v string) { a = append(a, "-e", k+"_IN="+v) }
-	if p.CN != "" {
-		if !nameRe.MatchString(p.CN) {
-			return nil, fail("ongeldige root-naam")
-		}
-		add("ROOT_CN", p.CN)
-	}
-	if p.O != "" {
-		if !nameRe.MatchString(p.O) {
-			return nil, fail("ongeldige organisatie")
-		}
-		add("ROOT_O", p.O)
-	}
-	if p.C != "" {
-		add("ROOT_C", p.C)
-	}
-	if p.Days > 0 {
-		add("ROOT_DAYS", strconv.Itoa(p.Days))
-	}
-	if p.KeyType != "" {
-		add("ROOT_KEY", p.KeyType)
-	}
-	if p.IntermediateDays > 0 {
-		add("INTERMEDIATE_DAYS", strconv.Itoa(p.IntermediateDays))
-	}
-	if p.CRLDays > 0 {
-		add("CRL_DAYS", strconv.Itoa(p.CRLDays))
-	}
-	if p.PublishBaseURL != "" {
-		if !urlRe.MatchString(p.PublishBaseURL) {
-			return nil, fail("ongeldige publicatie-URL")
-		}
-		add("PUBLISH_BASE_URL", p.PublishBaseURL)
-	}
-	if !ncRe.MatchString(p.NameConstraints) {
-		return nil, fail("ongeldige name constraints")
-	}
-	a = append(a, "-e", "NAME_CONSTRAINTS_IN="+p.NameConstraints)
-	return a, nil
-}
-
-// withRoot start de root-container indien nodig en zet hem daarna terug in de oude staat.
-func withRoot(fn func() (string, error)) (string, error) {
-	if err := ensureRootQuadlet(); err != nil {
-		return "", err
-	}
-	was := containerState("rzpki-root") == "running"
-	if !was {
-		if err := systemctl("start", "rzpki-root.service"); err != nil {
-			return "", err
-		}
-		for i := 0; i < 30 && containerState("rzpki-root") != "running"; i++ {
-			time.Sleep(time.Second)
-		}
-	}
-	out, err := fn()
-	if !was {
-		_ = systemctl("stop", "rzpki-root.service")
-	}
-	cacheRootStatus()
-	return out, err
-}
-
-func rootExec(stdin string, envArgs []string, args ...string) (string, error) {
-	a := append([]string{"exec", "-i"}, envArgs...)
-	a = append(a, "rzpki-root", "rzpki-root")
-	a = append(a, args...)
-	return run(stdin, "podman", a...)
-}
-
-func cacheRootStatus() {
-	if containerState("rzpki-root") != "running" {
-		return
-	}
-	if out, err := rootExec("", nil, "status"); err == nil {
-		_ = writeFile(filepath.Join(stateDir, "root-status.json"), out, 0o600)
-	}
-}
-
-func rootStatus() json.RawMessage {
-	if containerState("rzpki-root") == "running" {
-		cacheRootStatus()
-	}
-	b, err := os.ReadFile(filepath.Join(stateDir, "root-status.json"))
-	if err != nil || !json.Valid(b) {
-		return json.RawMessage(`{"installed":false}`)
-	}
-	return b
-}
-
-func checkPass(p string) error {
-	if len(p) < 12 || strings.ContainsAny(p, "\n\r") {
-		return fail("passphrase moet minimaal 12 tekens zijn (zonder regeleinden)")
-	}
-	return nil
-}
-
-func rootInstall(p rootParams) (any, error) {
-	if err := checkPass(p.Passphrase); err != nil {
-		return nil, err
-	}
-	if p.KeyType != "rsa4096" && p.KeyType != "ec384" {
-		return nil, fail("sleuteltype moet rsa4096 of ec384 zijn")
-	}
-	envA, err := p.envArgs()
-	if err != nil {
-		return nil, err
-	}
-	if s := rootStatus(); strings.Contains(string(s), `"installed":true`) {
-		return nil, fail("root CA is al geïnstalleerd")
-	}
-	out, err := withRoot(func() (string, error) { return rootExec(p.Passphrase+"\n", envA, "init") })
-	if err != nil {
-		return nil, err
-	}
-	if _, err := parseCert(out); err != nil {
-		return nil, err
-	}
-	return map[string]any{"cert": out, "status": rootStatus()}, nil
-}
-
-func rootSign(p rootParams) (any, error) {
-	if err := checkPass(p.Passphrase); err != nil {
-		return nil, err
-	}
-	b, _ := pem.Decode([]byte(p.CSR))
-	if b == nil || !strings.Contains(b.Type, "CERTIFICATE REQUEST") {
-		return nil, fail("geen geldige CSR")
-	}
-	if _, err := x509.ParseCertificateRequest(b.Bytes); err != nil {
-		return nil, fail("CSR niet leesbaar: %v", err)
-	}
-	envA, err := p.envArgs()
-	if err != nil {
-		return nil, err
-	}
-	out, err := withRoot(func() (string, error) { return rootExec(p.Passphrase+"\n"+p.CSR, envA, "sign") })
-	if err != nil {
-		return nil, err
-	}
-	return map[string]any{"cert": out}, nil
-}
-
-func rootCRL(p rootParams) (any, error) {
-	if err := checkPass(p.Passphrase); err != nil {
-		return nil, err
-	}
-	args := []string{"crl"}
-	if p.Serial != "" {
-		if !hexRe.MatchString(p.Serial) {
-			return nil, fail("ongeldige serial")
-		}
-		args = []string{"revoke", p.Serial}
-	}
-	out, err := withRoot(func() (string, error) { return rootExec(p.Passphrase+"\n", nil, args...) })
-	if err != nil {
-		return nil, err
-	}
-	return map[string]any{"crl": out, "status": rootStatus()}, nil
-}
-
-func rootCert() (any, error) {
-	out, err := withRoot(func() (string, error) { return rootExec("", nil, "cert") })
-	if err != nil {
-		return nil, err
-	}
-	return map[string]any{"cert": out}, nil
-}
-
 // ------------------------------------------------------------------ intermediate (step-ca)
 type caParams struct {
 	CN              string            `json:"cn"`
@@ -376,11 +141,6 @@ type caParams struct {
 	Templates       map[string]string `json:"templates"`
 	RootPEM         string            `json:"root_pem"`
 	IntermediatePEM string            `json:"intermediate_pem"`
-}
-
-func stepRun(stdin string, shell string) (string, error) {
-	return run(stdin, "podman", "run", "--rm", "-i", "--network=none", "-v", "rzpki-ca:/home/step:Z",
-		"--entrypoint", "/bin/sh", stepImage, "-c", shell)
 }
 
 func caPrepare(p caParams) (any, error) {
@@ -395,7 +155,7 @@ func caPrepare(p caParams) (any, error) {
 	if st := containerState("rzpki-ca"); st == "running" {
 		return nil, fail("de intermediate CA draait al; stop hem eerst als je opnieuw wilt installeren")
 	}
-	_, _ = run("", "podman", "volume", "create", "--ignore", "rzpki-ca")
+	createCAVolume()
 	// CN gaat via stdin om quoting-problemen te voorkomen
 	script := `set -e; read -r CN; mkdir -p /home/step/certs /home/step/secrets /home/step/config /home/step/templates
 step certificate create "$CN" /home/step/certs/intermediate.csr /home/step/secrets/intermediate_ca_key --csr ` + kty + ` --no-password --insecure -f >/dev/null 2>&1
@@ -472,22 +232,23 @@ func caInstall(p caParams) (any, error) {
 		fmt.Sprintf(caQuadlet, stepImage, network, caPort), 0o644); err != nil {
 		return nil, err
 	}
-	if err := systemctl("daemon-reload"); err != nil {
+	if err := unitCtl("daemon-reload", ""); err != nil {
 		return nil, err
 	}
-	_ = systemctl("stop", "rzpki-ca.service")
-	if err := systemctl("start", "rzpki-ca.service"); err != nil {
+	_ = unitCtl("stop", "rzpki-ca.service")
+	if err := unitCtl("start", "rzpki-ca.service"); err != nil {
 		return nil, err
 	}
 	if err := waitHealth(root, 90*time.Second); err != nil {
-		logs, _ := run("", "podman", "logs", "--tail", "30", "rzpki-ca")
+		logs, _ := containerLogs("rzpki-ca", 30)
 		return nil, fail("step-ca start niet: %v\n%s", err, logs)
 	}
 	return map[string]any{"ok": true}, nil
 }
 
 func publicKeyEqual(a, b any) bool {
-	if x, ok := a.(interface{ Equal(any) bool }); ok {
+	// Let op: crypto.PublicKey is een eigen type (geen alias van any), dus Equal(any) matcht niet.
+	if x, ok := a.(interface{ Equal(crypto.PublicKey) bool }); ok {
 		return x.Equal(b)
 	}
 	return false
@@ -516,30 +277,19 @@ func waitHealth(root *x509.Certificate, d time.Duration) error {
 	return last
 }
 
-// ------------------------------------------------------------------ service control
-var services = map[string]string{"root": "rzpki-root.service", "ca": "rzpki-ca.service"}
-
+// ------------------------------------------------------------------ service control (alleen de intermediate;
+// de root gaat via root/start en root/stop vanwege de versleuteling)
 func control(name, action string) (any, error) {
-	svc, ok := services[name]
-	if !ok {
-		return nil, fail("onbekende service")
+	if name != "ca" {
+		return nil, fail("de root zet je aan/uit via root/start en root/stop")
 	}
 	if action != "start" && action != "stop" && action != "restart" {
 		return nil, fail("onbekende actie")
 	}
-	if name == "root" {
-		if err := ensureRootQuadlet(); err != nil {
-			return nil, err
-		}
-	}
-	if err := systemctl(action, svc); err != nil {
+	if err := unitCtl(action, "rzpki-ca.service"); err != nil {
 		return nil, err
 	}
-	if name == "root" && action != "stop" {
-		time.Sleep(time.Second)
-		cacheRootStatus()
-	}
-	return map[string]any{"state": containerState("rzpki-" + name)}, nil
+	return map[string]any{"state": containerState("rzpki-ca")}, nil
 }
 
 func status() (any, error) {
@@ -559,7 +309,7 @@ func logs(name string, lines int) (any, error) {
 	if lines <= 0 || lines > 1000 {
 		lines = 200
 	}
-	out, err := run("", "podman", "logs", "--tail", strconv.Itoa(lines), name)
+	out, err := containerLogs(name, lines)
 	if err != nil {
 		return map[string]any{"logs": ""}, nil
 	}
@@ -567,14 +317,27 @@ func logs(name string, lines int) (any, error) {
 }
 
 func portalReload() (any, error) {
-	_, err := run("", "podman", "exec", "rzpki-portal", "apachectl", "-k", "graceful")
+	err := portalReloadCmd()
 	return map[string]any{"ok": err == nil}, err
 }
 
+func parseCSR(p string) (*x509.CertificateRequest, error) {
+	b, _ := pem.Decode([]byte(p))
+	if b == nil || !strings.Contains(b.Type, "CERTIFICATE REQUEST") {
+		return nil, fail("geen geldige CSR")
+	}
+	csr, err := x509.ParseCertificateRequest(b.Bytes)
+	if err != nil {
+		return nil, fail("CSR niet leesbaar: %v", err)
+	}
+	return csr, nil
+}
+
 // ------------------------------------------------------------------ HTTP
+// Leesacties (status, taken, logs, sleutel ophalen) lopen altijd; wijzigende acties één tegelijk.
+// Een taak (root aan/uit) houdt de lock vast tot hij klaar is.
 func handle(w http.ResponseWriter, r *http.Request) {
-	mu.Lock()
-	defer mu.Unlock()
+	path := strings.TrimPrefix(r.URL.Path, "/v1/")
 	var res any
 	var err error
 	decode := func(v any) error {
@@ -583,43 +346,68 @@ func handle(w http.ResponseWriter, r *http.Request) {
 		}
 		return json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(v)
 	}
-	path := strings.TrimPrefix(r.URL.Path, "/v1/")
+	readOnly := path == "status" || path == "root/pending-key" || strings.HasPrefix(path, "jobs/") || strings.HasPrefix(path, "logs/")
+	isJob := path == "root/start" || path == "root/stop"
+	if !readOnly {
+		if !mu.TryLock() {
+			writeJSON(w, 409, map[string]string{"error": "er loopt al een actie op de PKI; wacht tot die klaar is"})
+			return
+		}
+		if !isJob {
+			defer mu.Unlock()
+		}
+	}
+	jobStarted := false
+	var p rootParams
 	switch {
 	case path == "status":
 		res, err = status()
+	case strings.HasPrefix(path, "jobs/"):
+		res, err = jobStatus(strings.TrimPrefix(path, "jobs/"))
 	case path == "root/install":
-		var p rootParams
 		if err = decode(&p); err == nil {
 			res, err = rootInstall(p)
 		}
+	case path == "root/pending-key":
+		res, err = rootPendingKey()
+	case path == "root/newkey":
+		res, err = rootNewKey()
+	case path == "root/verify":
+		if err = decode(&p); err == nil {
+			res, err = rootVerify(p)
+		}
+	case path == "root/start":
+		if err = decode(&p); err == nil {
+			res, err = rootStartJob(p)
+			jobStarted = err == nil
+		}
+	case path == "root/stop":
+		res, err = rootStopJob()
+		jobStarted = err == nil
 	case path == "root/sign":
-		var p rootParams
 		if err = decode(&p); err == nil {
 			res, err = rootSign(p)
 		}
 	case path == "root/crl":
-		var p rootParams
 		if err = decode(&p); err == nil {
 			res, err = rootCRL(p)
 		}
-	case path == "root/cert":
-		res, err = rootCert()
 	case path == "ca/prepare":
-		var p caParams
-		if err = decode(&p); err == nil {
-			res, err = caPrepare(p)
+		var c caParams
+		if err = decode(&c); err == nil {
+			res, err = caPrepare(c)
 		}
 	case path == "ca/install":
-		var p caParams
-		if err = decode(&p); err == nil {
-			res, err = caInstall(p)
+		var c caParams
+		if err = decode(&c); err == nil {
+			res, err = caInstall(c)
 		}
 	case strings.HasPrefix(path, "control/"):
 		parts := strings.Split(path, "/")
 		if len(parts) == 3 && r.Method == http.MethodPost {
 			res, err = control(parts[1], parts[2])
 		} else {
-			err = fail("gebruik POST /v1/control/<root|ca>/<start|stop|restart>")
+			err = fail("gebruik POST /v1/control/ca/<start|stop|restart>")
 		}
 	case strings.HasPrefix(path, "logs/"):
 		n, _ := strconv.Atoi(r.URL.Query().Get("lines"))
@@ -627,21 +415,32 @@ func handle(w http.ResponseWriter, r *http.Request) {
 	case path == "portal/reload":
 		res, err = portalReload()
 	default:
+		if isJob {
+			mu.Unlock()
+		}
 		http.NotFound(w, r)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
+	if isJob && !jobStarted {
+		mu.Unlock() // taak niet gestart: lock zelf vrijgeven
+	}
 	if err != nil {
 		var ae apiErr
 		code := 500
 		if errors.As(err, &ae) {
 			code = 400
 		}
-		w.WriteHeader(code)
-		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		writeJSON(w, code, map[string]string{"error": err.Error()})
 		return
 	}
-	_ = json.NewEncoder(w).Encode(res)
+	writeJSON(w, 200, res)
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
 }
 
 func main() {
