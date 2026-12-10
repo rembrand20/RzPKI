@@ -82,7 +82,7 @@ func init() {
 				devRoot = true
 			}
 		case "rzpki-ca.service":
-			if (action == "stop" || action == "restart") && devCA != nil {
+			if (action == "stop" || action == "restart") && devCA != nil && devCA.Process != nil {
 				_ = devCA.Process.Signal(syscall.SIGTERM)
 				_, _ = devCA.Process.Wait()
 				devCA = nil
@@ -92,6 +92,7 @@ func init() {
 				devCA = exec.Command(filepath.Join(devBin, "step-ca"), filepath.Join(devDir, "step/config/ca.json"))
 				devCA.Stdout, devCA.Stderr = lf, lf
 				if err := devCA.Start(); err != nil {
+					devCA = nil
 					return err
 				}
 				go func(c *exec.Cmd) { _ = c.Wait() }(devCA)

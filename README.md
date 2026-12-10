@@ -72,6 +72,31 @@ Bijwerken gaat daarna via **Beheer → Updates** in het portal (zie [Updates](#u
 - Een **nieuwe root** krijgt altijd een nieuwe sleutel.
 - De root-**passphrase** blijft daarnaast gewoon bestaan: twee losse factoren.
 
+### Root vervangen (passphrase kwijt)
+
+De passphrase kan niet worden teruggezet: zonder passphrase kan niemand de root-sleutel nog gebruiken, ook niet met de vault-sleutel. De intermediate blijft wel gewoon werken. Wat je verliest, is het vernieuwen van de root-CRL (standaard 180 dagen geldig) en het tekenen van een nieuwe intermediate.
+
+Kies daarom op **PKI → Passphrase kwijt? Root vervangen**. Het portal doet dan:
+
+1. een volledige vangnet-backup (als je een [herstelsleutel](#backup-en-herstel) hebt);
+2. de oude root **archiveren** in het root-volume (`archive/<tijd>`), niet wissen;
+3. een **nieuwe root** maken met een nieuwe naam (standaard `… G2`) en een nieuwe passphrase;
+4. de nieuwe root de **bestaande intermediate-sleutel** opnieuw laten tekenen, met hetzelfde onderwerp;
+5. step-ca overzetten (een paar seconden herstart) en het portal een nieuw certificaat geven.
+
+Daarna download en controleer je de nieuwe vault-sleutel, net als bij een nieuwe installatie.
+
+Omdat de intermediate-sleutel dezelfde blijft, zijn **alle uitgegeven certificaten ook geldig onder de nieuwe root**. Je hoeft niets opnieuw uit te geven. Gebruikers, templates, de sleutelkluis, ACME en de intermediate-CRL blijven zoals ze zijn.
+
+Wat je zelf doet:
+
+- **Zet de nieuwe root op al je apparaten**, naast de oude: `/ca/root.crt` is nu de nieuwe root, de vorige staat op `/ca/root-vorige.crt`.
+- Servers die zelf een keten meesturen, krijgen de nieuwe keten bij de volgende verlenging (ACME vanzelf). Downloads van bestaande certificaten bevatten al de nieuwe keten.
+- De CRL van de oude root blijft op `/crl/root.crl` staan tot hij verloopt; de nieuwe root publiceert op `/crl/root-g2.crl`. Zorg dat apparaten de nieuwe root hebben voordat die oude CRL verloopt (de PKI-pagina toont de datum).
+- Tijdens de overgang stuurt het portal beide intermediate-certificaten mee, zodat apparaten met alleen de oude root het nog vertrouwen. Staat de nieuwe root overal, kies dan **Overgang afronden**.
+
+Gaat er onderweg iets mis, dan kun je het opnieuw starten; stappen die al gedaan zijn, worden overgeslagen. Lukt het herstarten van step-ca niet, dan worden de oude certificaten teruggezet.
+
 ## Sleutelkluis: privésleutels uit het portal
 
 Kies je bij een aanvraag **Sleutel laten maken door portal**, dan gaat de privésleutel direct versleuteld de
@@ -295,6 +320,7 @@ De agent heeft een ontwikkel-build zonder Podman en systemd: `go build -tags dev
 - RPM-signing (`rpm -K` OK)
 - rollen en rechten
 - toegang tot templates aanvragen, goedkeuren (ook tijdelijk), afwijzen en intrekken, met mails via een test-SMTP-server
+- root vervangen bij een vergeten passphrase: bestaande certificaten geldig onder de nieuwe én de oude root, oude CRL blijft staan, overgang afronden, en verder gaan na een onderbreking
 - backups: herstelcode, versleuteling, planning, bewaartermijn, doellocatie (map), ophalen, uploaden; databases terugzetten met behoud van intrekkingen; volledig herstel via de CLI
 - updates via een test-repository: gelukte update, en een kapotte release die automatisch wordt teruggedraaid (inclusief database)
 

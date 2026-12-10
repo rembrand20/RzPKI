@@ -93,6 +93,9 @@ func envOr(k, d string) string {
 
 func vpath(n string) string { return filepath.Join(vaultDir, n) }
 
+// archiveDir: map in het volume met vervangen roots (zie cmdArchive)
+const archiveDir = "archive"
+
 // ------------------------------------------------------------------ profielen
 // Hetzelfde sleutelformaat wordt gebruikt voor de root-vault en voor de sleutelkluis van het portal
 // (privésleutels van certificaten). Elk profiel heeft een eigen PEM-type, archief-magic en HKDF-info,
@@ -527,7 +530,7 @@ func removeLegacy() {
 	entries, _ := os.ReadDir(vaultDir)
 	for _, e := range entries {
 		switch e.Name() {
-		case "root.vault", "vault.pub", "vault.pub.pending":
+		case "root.vault", "vault.pub", "vault.pub.pending", archiveDir:
 			continue
 		}
 		p := vpath(e.Name())
@@ -616,6 +619,45 @@ func cmdOpen() (any, error) {
 	return cmdInfo()
 }
 
+// archive: de huidige root (versleuteld archief, publieke sleutel, of een oude onversleutelde layout) opzij
+// zetten in archive/<tijd>, zodat er een nieuwe root gemaakt kan worden. Er wordt niets gewist: met de oude
+// vault-sleutel en passphrase blijft de oude root te openen. Een geopende root (tmpfs) wordt wel gewist;
+// die staat versleuteld in het archief.
+func cmdArchive() (any, error) {
+	entries, err := os.ReadDir(vaultDir)
+	if err != nil {
+		return nil, err
+	}
+	var move []string
+	for _, e := range entries {
+		if e.Name() != archiveDir && !strings.HasPrefix(e.Name(), ".") {
+			move = append(move, e.Name())
+		}
+	}
+	if len(move) == 0 {
+		return nil, errors.New("er is geen root om te archiveren")
+	}
+	name := time.Now().UTC().Format("20060102-150405")
+	dst := filepath.Join(vaultDir, archiveDir, name)
+	if err := os.MkdirAll(dst, 0o700); err != nil {
+		return nil, err
+	}
+	for _, n := range move {
+		if err := os.Rename(vpath(n), filepath.Join(dst, n)); err != nil {
+			return nil, fmt.Errorf("archiveren van %s mislukt: %v", n, err)
+		}
+	}
+	if ce, err := os.ReadDir(caDir); err == nil {
+		for _, e := range ce {
+			_ = os.RemoveAll(filepath.Join(caDir, e.Name()))
+		}
+	}
+	out, _ := cmdInfo()
+	m := out.(map[string]any)
+	m["archive"] = archiveDir + "/" + name
+	return m, nil
+}
+
 func cmdMigrate() (any, error) {
 	if exists(vpath("root.vault")) {
 		return nil, errors.New("de root is al versleuteld")
@@ -629,7 +671,7 @@ func cmdMigrate() (any, error) {
 	entries, _ := os.ReadDir(vaultDir)
 	for _, e := range entries {
 		switch e.Name() {
-		case "root.vault", "vault.pub", "vault.pub.pending":
+		case "root.vault", "vault.pub", "vault.pub.pending", archiveDir:
 			continue
 		}
 		if err := copyTree(vpath(e.Name()), filepath.Join(caDir, e.Name())); err != nil {
@@ -786,11 +828,11 @@ func cmdKvOpen() (any, error) {
 func main() {
 	cmds := map[string]func() (any, error){
 		"info": cmdInfo, "keygen": cmdKeygen, "check": cmdCheck, "commit": cmdCommit, "seal": cmdSeal,
-		"verify-archive": cmdVerifyArchive, "open": cmdOpen, "migrate": cmdMigrate, "discard": cmdDiscard,
+		"verify-archive": cmdVerifyArchive, "open": cmdOpen, "migrate": cmdMigrate, "discard": cmdDiscard, "archive": cmdArchive,
 		"kv-keygen": cmdKvKeygen, "kv-check": cmdKvCheck, "kv-seal": cmdKvSeal, "kv-open": cmdKvOpen,
 	}
 	if len(os.Args) != 2 || cmds[os.Args[1]] == nil {
-		fmt.Fprintln(os.Stderr, "gebruik: rzpki-vault info|keygen|check|commit|seal|verify-archive|open|migrate|discard|kv-keygen|kv-check|kv-seal|kv-open")
+		fmt.Fprintln(os.Stderr, "gebruik: rzpki-vault info|keygen|check|commit|seal|verify-archive|open|migrate|discard|archive|kv-keygen|kv-check|kv-seal|kv-open")
 		os.Exit(1)
 	}
 	res, err := cmds[os.Args[1]]()

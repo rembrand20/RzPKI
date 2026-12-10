@@ -50,7 +50,18 @@ $publicFiles = [
     '/ca/intermediate.pem' => ['intermediate.crt.pem', 'application/x-pem-file'],
     '/ca/chain.pem' => ['chain.pem', 'application/x-pem-file'],
     '/crl/root.crl' => ['root.crl', 'application/pkix-crl'],
+    '/ca/root-vorige.crt' => ['root-vorige.crt', 'application/pkix-cert'],
+    '/ca/root-vorige.pem' => ['root-vorige.crt.pem', 'application/x-pem-file'],
 ];
+// CRL van een vervangende root (root-g2.crl, …); de CRL van de vorige root blijft op zijn eigen adres staan
+route('GET', '/crl/(root-g[0-9]{1,3}\.crl)', function (string $name) {
+    $c = Pki::publicFile($name);
+    if ($c === null) {
+        throw new HttpError(404, 'Nog niet beschikbaar');
+    }
+    header('Cache-Control: public, max-age=3600');
+    App::download($c, $name, 'application/pkix-crl');
+});
 foreach ($publicFiles as $p => [$file, $mime]) {
     route('GET', preg_quote($p), function () use ($file, $mime, $p) {
         $c = Pki::publicFile($file);
@@ -553,7 +564,78 @@ route('POST', '/settings', function () {
 });
 route('GET', '/pki', function () {
     App::require('admin');
-    App::view('pki', ['st' => App::agent()->status(), 'crl' => Pki::rootCrlInfo(), 'kv' => KeyVault::stats()]);
+    $gen = max(1, (int)App::setting('root_gen'));
+    App::view('pki', ['st' => App::agent()->status(), 'crl' => Pki::rootCrlInfo(), 'kv' => KeyVault::stats(),
+        'prevCrl' => $gen > 1 ? Pki::rootCrlInfo($gen - 1) : null]);
+});
+// ---- root vervangen (passphrase kwijt): oude root archiveren, nieuwe root tekent de bestaande intermediate-sleutel
+function root_replace_default_cn(string $cn, int $gen): string
+{
+    if (preg_match('/^(.*) G(\d+)$/', $cn, $m)) {
+        return $m[1] . ' G' . ((int)$m[2] + 1);
+    }
+    return mb_substr($cn, 0, 60) . ' G' . ($gen + 1);
+}
+route('GET', '/pki/root/replace', function () {
+    $u = App::require('admin');
+    $s = App::settings();
+    if ($s['root_installed'] !== '1' || $s['ica_installed'] !== '1') {
+        redirect('/pki');
+    }
+    try {
+        $bk = App::agent()->call('backup/key', null, 10);
+    } catch (\Throwable) {
+        $bk = ['fp' => ''];
+    }
+    $st = App::agent()->status();
+    App::view('root_replace', ['s' => $s, 'user' => $u, 'state' => json_decode($s['root_replace'] ?: '{}', true) ?: [],
+        'backupKey' => (string)($bk['fp'] ?? ''), 'root' => $st['root'] ?? [], 'crl' => Pki::rootCrlInfo(),
+        'cn' => root_replace_default_cn($s['root_cn'], max(1, (int)$s['root_gen']))]);
+});
+route('POST', '/pki/root/replace', function () {
+    App::checkCsrf();
+    $u = App::require('admin');
+    Ops::confirm($u);
+    $s = App::settings();
+    $state = json_decode($s['root_replace'] ?: '{}', true) ?: [];
+    $pass = passphrase(true);
+    $cn = trim((string)($_POST['root_cn'] ?? ''));
+    if (($state['stage'] ?? '') === '') {
+        if (!preg_match('/^[A-Za-z0-9 .()_-]{1,64}$/', $cn)) {
+            throw new HttpError(400, 'Ongeldige naam voor de nieuwe root (letters, cijfers, spatie en . ( ) _ -).');
+        }
+        if (strcasecmp($cn, $s['root_cn']) === 0) {
+            throw new HttpError(400, 'Kies een andere naam dan de huidige root, zodat je ze op je apparaten uit elkaar houdt.');
+        }
+        if (!isset($_POST['understood'])) {
+            throw new HttpError(400, 'Bevestig dat je de gevolgen begrijpt.');
+        }
+    } else {
+        $cn = $s['root_cn'];
+    }
+    @set_time_limit(1200);
+    $steps = [];
+    try {
+        $r = Pki::replaceRoot($pass, $cn, isset($_POST['backup']), vaultKey(), function (string $x) use (&$steps) {
+            $steps[] = $x;
+        });
+    } catch (\Throwable $e) {
+        App::audit('root_replace_failed', end($steps) . ': ' . $e->getMessage());
+        App::flash('Root vervangen mislukt bij stap "' . end($steps) . '": ' . $e->getMessage()
+            . ' Je kunt het opnieuw proberen; wat al gedaan is, wordt overgeslagen.', 'err');
+        redirect('/pki/root/replace');
+    }
+    App::audit('root_replaced', $cn . ($r['backup'] ? " (vangnet {$r['backup']})" : ''));
+    App::flash('Nieuwe root CA ' . $cn . ' gemaakt en de intermediate is overgezet. Download nu de nieuwe root-sleutel en controleer hem;'
+        . ' daarna wordt de nieuwe root versleuteld en uitgezet.' . ($r['backup'] ? " Vangnet-backup: {$r['backup']}." : ''), 'warn');
+    redirect('/pki/root/key');
+});
+route('POST', '/pki/root/transition/finish', function () {
+    App::checkCsrf();
+    App::require('admin');
+    Pki::finishRootTransition();
+    App::flash('Overgang afgerond: het portal stuurt alleen nog de nieuwe keten mee.');
+    redirect('/pki');
 });
 // ---- sleutelkluis: kluissleutel maken (eenmalig tonen), controleren, opnieuw koppelen
 route('POST', '/pki/keyvault/new', function () {

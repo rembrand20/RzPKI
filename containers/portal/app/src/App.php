@@ -25,6 +25,8 @@ final class App
         'backup_keep' => '7', 'backup_keep_local' => '3', 'backup_target' => '{}', 'backup_fp' => '',
         // status (niet via instellingen-formulier)
         'root_installed' => '0', 'root_pem' => '', 'ica_installed' => '0', 'ica_pem' => '',
+        // root vervangen (passphrase kwijt): generatie, vorige root/intermediate tijdens de overgang, voortgang
+        'root_gen' => '1', 'root_prev_pem' => '', 'ica_prev_pem' => '', 'root_replaced_at' => '', 'root_replace' => '',
     ];
 
     public static PDO $db;

@@ -43,6 +43,8 @@ var (
 	urlRe  = regexp.MustCompile(`^https?://[A-Za-z0-9.:-]+$`)
 	ncRe   = regexp.MustCompile(`^[A-Za-z0-9.,:;/_-]*$`)
 	hexRe  = regexp.MustCompile(`^[0-9A-Fa-f]{1,64}$`)
+	// root.crl voor de eerste root, root-g2.crl enz. voor een vervangende root
+	crlNameRe = regexp.MustCompile(`^root(-g[0-9]{1,3})?\.crl$`)
 )
 
 // pending: net gegenereerde privésleutel, alleen in het geheugen van de agent tot de beheerder
@@ -210,6 +212,8 @@ type rootParams struct {
 	CRLDays          int    `json:"crl_days"`
 	PublishBaseURL   string `json:"publish_base_url"`
 	NameConstraints  string `json:"name_constraints"`
+	CRLName          string `json:"crl_name"`
+	Backup           bool   `json:"backup"`
 	CSR              string `json:"csr"`
 	Serial           string `json:"serial"`
 }
@@ -254,6 +258,12 @@ func (p rootParams) env() ([]string, error) {
 		return nil, fail("ongeldige name constraints")
 	}
 	a = append(a, "NAME_CONSTRAINTS_IN="+p.NameConstraints)
+	if p.CRLName != "" {
+		if !crlNameRe.MatchString(p.CRLName) {
+			return nil, fail("ongeldige CRL-naam")
+		}
+		add("ROOT_CRL_NAME", p.CRLName)
+	}
 	return a, nil
 }
 
@@ -459,6 +469,47 @@ func rootCRL(p rootParams) (any, error) {
 		return nil, err
 	}
 	return map[string]any{"crl": out, "status": rootStatus()}, nil
+}
+
+// rootArchive zet de huidige root opzij (zie rzpki-vault archive), voor het vervangen van een root waarvan
+// de passphrase kwijt is. Met backup=true wordt eerst een volledige backup gemaakt (als er een herstelsleutel is).
+func rootArchive(p rootParams) (any, error) {
+	if vi := liveVault(); !vi.Vault && !vi.Legacy && !vi.Plain {
+		return nil, fail("er is geen root om te vervangen")
+	}
+	res := map[string]any{}
+	if p.Backup {
+		if pub, err := loadBackupPub(); err == nil {
+			unlock, err := backupLock()
+			if err != nil {
+				return nil, err
+			}
+			name, err := backupToDir(pub, "full", "voor-rootwissel")
+			unlock()
+			if err != nil {
+				return nil, fail("vangnet-backup mislukt, er is niets veranderd: %v", err)
+			}
+			res["backup"] = name
+		}
+	}
+	if err := startRootContainer(); err != nil {
+		return nil, err
+	}
+	out, err := vault("archive", "")
+	if err != nil {
+		return nil, err
+	}
+	var a struct {
+		Archive string `json:"archive"`
+	}
+	_ = json.Unmarshal([]byte(out), &a)
+	res["archive"] = a.Archive
+	clearPending()
+	_ = stopRootContainer() // tmpfs leeg
+	for _, f := range []string{"vault.json", "root-status.json"} {
+		_ = os.Remove(filepath.Join(stateDir, f))
+	}
+	return res, nil
 }
 
 // ------------------------------------------------------------------ achtergrondtaken met voortgang

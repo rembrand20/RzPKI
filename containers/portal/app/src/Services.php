@@ -268,14 +268,21 @@ final class Pki
             'passphrase' => $pass, 'vault_key' => $vaultKey, 'cn' => $s['root_cn'], 'o' => $s['org'], 'c' => strtoupper($s['country']),
             'days' => (int)$s['root_days'], 'key_type' => $s['root_key'], 'intermediate_days' => (int)$s['ica_days'],
             'crl_days' => (int)$s['root_crl_days'], 'publish_base_url' => App::publishBase(),
-            'name_constraints' => $s['name_constraints'],
+            'name_constraints' => $s['name_constraints'], 'crl_name' => self::crlName(),
         ];
+    }
+
+    /** Bestandsnaam van de CRL van de huidige root: root.crl, of root-g2.crl enz. na het vervangen van de root. */
+    public static function crlName(?int $gen = null): string
+    {
+        $gen ??= max(1, (int)App::setting('root_gen'));
+        return $gen <= 1 ? 'root.crl' : "root-g$gen.crl";
     }
 
     private static function storeCrl(string $crlPem): void
     {
         $der = base64_decode(preg_replace('/-----[A-Z0-9 ]+-----|\s/', '', $crlPem));
-        self::writePublic('root.crl', $der);
+        self::writePublic(self::crlName(), $der);
     }
 
     /**
@@ -349,6 +356,115 @@ final class Pki
     }
 
     /**
+     * Root vervangen als de passphrase kwijt is. De oude root wordt gearchiveerd (niet gewist), er komt een nieuwe root
+     * met een nieuwe passphrase, en die tekent de bestaande intermediate-sleutel opnieuw. Uitgegeven certificaten blijven
+     * daardoor geldig; apparaten moeten alleen de nieuwe root krijgen. Kan na een onderbreking opnieuw gestart worden:
+     * de voortgang staat in de instelling root_replace.
+     * Daarna blijft de nieuwe root aan tot de beheerder de nieuwe vault-sleutel heeft gedownload en gecontroleerd.
+     *
+     * @param callable(string):void $step voortgangsmelding
+     * @return array{backup: ?string, archive: ?string, fingerprint: string}
+     */
+    public static function replaceRoot(string $pass, string $cn, bool $backup, string $vaultKey, callable $step): array
+    {
+        $s = App::settings();
+        if ($s['root_installed'] !== '1' || $s['ica_installed'] !== '1') {
+            throw new HttpError(409, 'Er is nog geen volledige PKI; installeer gewoon een root en intermediate.');
+        }
+        $agent = App::agent();
+        $state = json_decode($s['root_replace'] ?: '{}', true) ?: [];
+        $out = ['backup' => $state['backup'] ?? null, 'archive' => $state['archive'] ?? null, 'fingerprint' => ''];
+        $save = function (array $st) use (&$state) {
+            $state = $st + $state;
+            App::saveSettings(['root_replace' => json_encode($state)]);
+        };
+
+        if (($state['stage'] ?? '') === '') {
+            $step('Vangnet-backup maken en de oude root archiveren');
+            $r = $agent->call('root/archive', ['backup' => $backup], 900);
+            $out['backup'] = $r['backup'] ?? null;
+            $out['archive'] = $r['archive'] ?? null;
+            $gen = max(1, (int)$s['root_gen']) + 1;
+            // vorige root en intermediate bewaren voor de overgang; de oude root-CRL blijft op zijn adres staan
+            App::saveSettings(['root_prev_pem' => $s['root_pem'], 'ica_prev_pem' => $s['ica_pem'], 'root_gen' => (string)$gen]);
+            self::writePublic('root-vorige.crt.pem', $s['root_pem']);
+            self::writePublic('root-vorige.crt', Crypto::pemToDer($s['root_pem']));
+            $save(['stage' => 'archived', 'backup' => $out['backup'], 'archive' => $out['archive'], 'gen' => $gen, 'at' => time()]);
+            App::audit('root_archived', ($out['archive'] ?? '') . ($out['backup'] ? " vangnet {$out['backup']}" : ''));
+        }
+
+        if ($state['stage'] === 'archived') {
+            $step('Nieuwe root CA maken');
+            App::saveSettings(['root_cn' => $cn]);
+            $res = $agent->call('root/install', self::rootParams($pass));
+            $cert = Crypto::cleanPem($res['cert']);
+            self::writePublic('root.crt.pem', $cert);
+            self::writePublic('root.crt', Crypto::pemToDer($cert));
+            App::saveSettings(['root_pem' => $cert]);
+            $save(['stage' => 'root', 'fingerprint' => $res['fingerprint']]);
+            App::audit('root_installed', Crypto::certInfo($cert)['sha256'] . ' vault ' . $res['fingerprint'] . ' (vervangende root)');
+        }
+
+        if ($state['stage'] === 'root') {
+            $s = App::settings();
+            $step('Intermediate opnieuw laten tekenen door de nieuwe root (zelfde sleutel)');
+            $csr = $agent->call('ca/recert-csr', [])['csr'];
+            $ica = Crypto::cleanPem($agent->call('root/sign', self::rootParams($pass, $vaultKey) + ['csr' => $csr])['cert']);
+            self::storeCrl($agent->call('root/crl', ['passphrase' => $pass, 'vault_key' => $vaultKey])['crl']);
+
+            $step('step-ca overzetten op de nieuwe root');
+            $agent->call('ca/recertify', ['root_pem' => $s['root_pem'], 'intermediate_pem' => $ica]);
+            $root = $s['root_pem'];
+            self::writePublic('intermediate.crt.pem', $ica);
+            self::writePublic('intermediate.crt', Crypto::pemToDer($ica));
+            self::writePublic('chain.pem', trim($ica) . "\n" . trim($root) . "\n");
+            App::saveSettings(['ica_pem' => $ica, 'root_replaced_at' => (string)time()]);
+            // downloads van bestaande certificaten krijgen de nieuwe keten
+            $oldFp = Crypto::certInfo($s['ica_prev_pem'])['sha256'] ?? '';
+            $upd = App::$db->prepare('UPDATE requests SET chain_pem = ? WHERE id = ?');
+            foreach (App::$db->query("SELECT id, chain_pem FROM requests WHERE chain_pem IS NOT NULL AND chain_pem <> ''") as $r) {
+                try {
+                    $fp = Crypto::certInfo(Crypto::cleanPem((string)$r['chain_pem']))['sha256'];
+                } catch (\Throwable) {
+                    continue;
+                }
+                if ($oldFp !== '' && $fp === $oldFp) {
+                    $upd->execute([trim($ica) . "\n", $r['id']]);
+                }
+            }
+            $save(['stage' => 'ca']);
+            App::audit('intermediate_recertified', Crypto::certInfo($ica)['sha256']);
+        }
+
+        if ($state['stage'] === 'ca') {
+            $step('Nieuw TLS-certificaat voor het portal');
+            try {
+                self::issuePortalCert();
+            } catch (\Throwable $e) {
+                App::audit('portal_cert_renew_failed', $e->getMessage(), 'system');
+            }
+            $out['fingerprint'] = (string)($state['fingerprint'] ?? '');
+            App::saveSettings(['root_replace' => '']);
+            Mailer::notify('notify_system', Mailer::roleMails('admin'), 'Root CA vervangen',
+                "De root CA van Rz//PKI is vervangen door " . App::setting('root_cn') . ".\n\n"
+                . "Uitgegeven certificaten blijven geldig. Zet de nieuwe root op al je apparaten:\n"
+                . Mailer::link('/acme') . "\n");
+        }
+        return $out;
+    }
+
+    /** Einde van de overgang: de vorige root en intermediate gaan uit de keten van het portal. */
+    public static function finishRootTransition(): void
+    {
+        App::saveSettings(['root_prev_pem' => '', 'ica_prev_pem' => '']);
+        try {
+            self::issuePortalCert();
+        } catch (\Throwable) {
+        }
+        App::audit('root_transition_done');
+    }
+
+    /**
      * Brengt de configuratie van een bestaande CA op de huidige versie (bijv. de templates-provisioner toevoegen).
      * Herstart step-ca; bij een fout zet de agent de oude configuratie terug.
      */
@@ -406,7 +522,11 @@ final class Pki
         $tls = App::$data . '/tls';
         file_put_contents("$tls/portal.key.new", $keyPem);
         chmod("$tls/portal.key.new", 0600);
-        file_put_contents("$tls/portal.crt.new", trim($res['crt']) . "\n" . self::publicFile('intermediate.crt.pem'));
+        // Tijdens de overgang naar een nieuwe root ook het vorige intermediate-certificaat (zelfde sleutel) meesturen,
+        // zodat browsers die alleen de oude root kennen het portal nog vertrouwen.
+        $prev = App::setting('ica_prev_pem');
+        file_put_contents("$tls/portal.crt.new", trim($res['crt']) . "\n" . trim((string)self::publicFile('intermediate.crt.pem')) . "\n"
+            . ($prev !== '' ? trim($prev) . "\n" : ''));
         rename("$tls/portal.key.new", "$tls/portal.key");
         rename("$tls/portal.crt.new", "$tls/portal.crt");
         App::saveSettings(['portal_cert_expires' => (string)Crypto::certInfo($res['crt'])['not_after']]);
@@ -456,9 +576,9 @@ final class Pki
         return is_file($cache) ? (string)file_get_contents($cache) : null;
     }
 
-    public static function rootCrlInfo(): ?array
+    public static function rootCrlInfo(?int $gen = null): ?array
     {
-        $der = self::publicFile('root.crl');
+        $der = self::publicFile(self::crlName($gen));
         if (!$der) {
             return null;
         }

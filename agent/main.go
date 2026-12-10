@@ -313,6 +313,109 @@ func caConfigure(p caParams) (any, error) {
 	return nil, fail("step-ca start niet met de nieuwe configuratie; de oude is teruggezet.\n%s", logs)
 }
 
+// ------------------------------------------------------------------ intermediate opnieuw laten tekenen (root vervangen)
+// Bij het vervangen van de root blijft de intermediate-sleutel dezelfde: de nieuwe root tekent een nieuw certificaat
+// met precies hetzelfde onderwerp en dezelfde publieke sleutel. Daardoor blijven alle uitgegeven certificaten geldig
+// (ze passen onder het oude én het nieuwe intermediate-certificaat) en blijven de CRL en ACME gewoon werken.
+
+func currentIntermediate() (*x509.Certificate, error) {
+	out, err := stepRun("", "cat /home/step/certs/intermediate_ca.crt")
+	if err != nil {
+		return nil, fail("intermediate-certificaat van de CA niet gevonden")
+	}
+	return parseCert(out)
+}
+
+// caRecertCSR maakt een CSR met de bestaande intermediate-sleutel en hetzelfde onderwerp.
+func caRecertCSR() (any, error) {
+	cur, err := currentIntermediate()
+	if err != nil {
+		return nil, err
+	}
+	cn := cur.Subject.CommonName
+	if cn == "" || strings.ContainsAny(cn, "\n\r") {
+		return nil, fail("het huidige intermediate-certificaat heeft geen bruikbare naam")
+	}
+	script := `set -e; read -r CN
+step certificate create "$CN" /home/step/certs/intermediate-recert.csr --csr --key /home/step/secrets/intermediate_ca_key -f >/dev/null 2>&1
+cat /home/step/certs/intermediate-recert.csr`
+	out, err := stepRun(cn+"\n", script)
+	if err != nil {
+		return nil, err
+	}
+	csr, err := parseCSR(out)
+	if err != nil {
+		return nil, err
+	}
+	if !publicKeyEqual(csr.PublicKey, cur.PublicKey) {
+		return nil, fail("CSR hoort niet bij de intermediate-sleutel")
+	}
+	return map[string]any{"csr": out, "cn": cn}, nil
+}
+
+// caRecertify installeert de nieuwe root en het opnieuw getekende intermediate-certificaat en herstart step-ca.
+// Start hij niet, dan worden de oude certificaten teruggezet.
+func caRecertify(p caParams) (any, error) {
+	root, err := parseCert(p.RootPEM)
+	if err != nil {
+		return nil, fail("root: %v", err)
+	}
+	ica, err := parseCert(p.IntermediatePEM)
+	if err != nil {
+		return nil, fail("intermediate: %v", err)
+	}
+	if err := ica.CheckSignatureFrom(root); err != nil {
+		return nil, fail("intermediate is niet door deze root ondertekend")
+	}
+	cur, err := currentIntermediate()
+	if err != nil {
+		return nil, err
+	}
+	if !publicKeyEqual(ica.PublicKey, cur.PublicKey) {
+		return nil, fail("het nieuwe intermediate-certificaat hoort niet bij de sleutel van de CA")
+	}
+	if !bytes.Equal(ica.RawSubject, cur.RawSubject) {
+		return nil, fail("het onderwerp van het nieuwe intermediate-certificaat wijkt af (%s ≠ %s); uitgegeven certificaten zouden dan niet meer passen", ica.Subject, cur.Subject)
+	}
+	ts := time.Now().Format("20060102-150405")
+	certs := map[string]string{"/home/step/certs/root_ca.crt": p.RootPEM, "/home/step/certs/intermediate_ca.crt": p.IntermediatePEM}
+	old := map[string]string{}
+	for path := range certs {
+		c, err := stepRun("", "cat '"+path+"'")
+		if err != nil {
+			return nil, fail("%s niet gevonden", path)
+		}
+		old[path] = c
+		if _, err := stepRun(c, "cat > '"+path+".vorige-"+ts+"'"); err != nil {
+			return nil, err
+		}
+	}
+	write := func(m map[string]string) error {
+		for path, content := range m {
+			if _, err := stepRun(content, "cat > '"+path+"'"); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := write(certs); err != nil {
+		_ = write(old)
+		return nil, err
+	}
+	if err := unitCtl("restart", "rzpki-ca.service"); err == nil {
+		if err = waitHealth(root, 90*time.Second); err == nil {
+			return map[string]any{"ok": true}, nil
+		}
+	}
+	logs, _ := containerLogs("rzpki-ca", 30)
+	_ = write(old)
+	_ = unitCtl("restart", "rzpki-ca.service")
+	if prev, err := parseCert(old["/home/step/certs/root_ca.crt"]); err == nil {
+		_ = waitHealth(prev, 60*time.Second)
+	}
+	return nil, fail("step-ca start niet met de nieuwe root; de oude certificaten zijn teruggezet.\n%s", logs)
+}
+
 func publicKeyEqual(a, b any) bool {
 	// Let op: crypto.PublicKey is een eigen type (geen alias van any), dus Equal(any) matcht niet.
 	if x, ok := a.(interface{ Equal(crypto.PublicKey) bool }); ok {
@@ -487,6 +590,17 @@ func handle(w http.ResponseWriter, r *http.Request) {
 		var c caParams
 		if err = decode(&c); err == nil {
 			res, err = caInstall(c)
+		}
+	case path == "ca/recert-csr":
+		res, err = caRecertCSR()
+	case path == "ca/recertify":
+		var c caParams
+		if err = decode(&c); err == nil {
+			res, err = caRecertify(c)
+		}
+	case path == "root/archive":
+		if err = decode(&p); err == nil {
+			res, err = rootArchive(p)
 		}
 	case path == "ca/configure":
 		var c caParams

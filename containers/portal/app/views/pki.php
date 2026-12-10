@@ -19,7 +19,7 @@ $rootOk = $s['root_installed'] === '1'; $icaOk = $s['ica_installed'] === '1'; ?>
       en kun je hem alleen met dat bestand weer aanzetten.</p>
     <dl class="small"><dt>Naam</dt><dd><?= e("CN={$s['root_cn']}, O={$s['org']}, C={$s['country']}") ?></dd>
       <dt>Sleutel / geldigheid</dt><dd><?= e($s['root_key']) ?> · <?= (int)$s['root_days'] ?> dagen</dd>
-      <dt>Publicatie</dt><dd>http://<?= e($s['fqdn']) ?>/ca/root.crt · /crl/root.crl</dd></dl>
+      <dt>Publicatie</dt><dd>http://<?= e($s['fqdn']) ?>/ca/root.crt · /crl/<?= e(Pki::crlName()) ?></dd></dl>
     <?php if ($s['fqdn'] === App::DEFAULTS['fqdn']): ?>
     <div class="flash warn">De FQDN staat nog op het voorbeeld <b><?= e($s['fqdn']) ?></b>. Vul eerst de <a href="/settings">instellingen</a> in en sla ze op.</div>
     <?php else: ?>
@@ -66,6 +66,16 @@ $rootOk = $s['root_installed'] === '1'; $icaOk = $s['ica_installed'] === '1'; ?>
       </form>
     <?php endif; ?>
     <div class="actions"><a class="btn" href="/ca/root.crt">root.crt downloaden</a></div>
+    <?php if ($s['root_replace'] !== ''): ?>
+      <div class="flash err"><b>Het vervangen van de root is niet afgemaakt.</b> <a class="btn sm primary" href="/pki/root/replace">Verder gaan →</a></div>
+    <?php elseif ($s['root_prev_pem'] !== ''): $prev = Crypto::certInfo($s['root_prev_pem']); ?>
+      <div class="flash warn"><b>Overgang naar de nieuwe root</b> (sinds <?= fmt_ts((int)$s['root_replaced_at']) ?>).
+        Zet de nieuwe root op al je apparaten. Uitgegeven certificaten blijven geldig onder beide roots.
+        <dl class="small"><dt>Vorige root</dt><dd><?= e($prev['subject'] ?? '') ?> · <span class="mono"><?= e(substr($prev['sha256'] ?? '', 0, 23)) ?>…</span> · <a href="/ca/root-vorige.crt">download</a></dd>
+          <dt>CRL vorige root</dt><dd><?= $prevCrl ? 'geldig tot ' . fmt_ts($prevCrl['next'], false) . " (nog {$prevCrl['days']} dagen; kan niet meer vernieuwd worden)" : 'onbekend' ?></dd></dl>
+        <form method="post" action="/pki/root/transition/finish" data-confirm="Staat de nieuwe root op al je apparaten? Het portal stuurt daarna alleen nog de nieuwe keten mee."><?= csrf_field() ?>
+          <button class="sm">Overgang afronden</button> <span class="small mute">Het portal stuurt nu ook het vorige intermediate-certificaat mee, zodat apparaten met alleen de oude root het nog vertrouwen.</span></form></div>
+    <?php endif; ?>
     <?php if (!$needsVerify && !empty($vi['vault'])): ?>
     <details><summary>Root-CRL vernieuwen</summary>
       <form method="post" action="/pki/root/crl" enctype="multipart/form-data"><?= csrf_field() ?>
@@ -73,6 +83,14 @@ $rootOk = $s['root_installed'] === '1'; $icaOk = $s['ica_installed'] === '1'; ?>
         <?php if (!$open): ?><?php vault_key_fields(true); ?><?php endif; ?>
         <div class="actions"><button>CRL vernieuwen</button></div></form>
       <p class="small mute"><?= $open ? 'De root staat aan.' : 'De root wordt hiervoor kort geopend en daarna weer versleuteld en uitgezet.' ?></p>
+    </details>
+    <?php endif; ?>
+    <?php if ($icaOk && $s['root_replace'] === '' && $s['root_prev_pem'] === '' && !$needsVerify): ?>
+    <details><summary>Passphrase kwijt? Root vervangen</summary>
+      <p class="small">Zonder passphrase kan de root niet meer gebruikt worden: geen root-CRL vernieuwen en geen intermediate tekenen.
+        Je kunt dan een nieuwe root maken die de bestaande intermediate-sleutel opnieuw tekent. Uitgegeven certificaten blijven geldig;
+        de nieuwe root moet wel op je apparaten.</p>
+      <a class="btn" href="/pki/root/replace">Root vervangen…</a>
     </details>
     <?php endif; ?>
   <?php endif; ?>
