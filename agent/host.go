@@ -47,8 +47,8 @@ var (
 			return out, nil
 		}
 		// Quadlet-containers draaien met --rm: na een crash is de container weg,
-		// maar de uitvoer staat nog in de journal van de unit.
-		jout, jerr := run("", "journalctl", "--user", "-u", name+".service", "-n", strconv.Itoa(lines), "--no-pager", "-o", "cat")
+		// maar de uitvoer staat nog in de journal (log-driver journald).
+		jout, jerr := run("", "journalctl", "CONTAINER_NAME="+name, "-n", strconv.Itoa(lines), "--no-pager", "-o", "cat")
 		if jerr == nil && strings.TrimSpace(jout) != "" {
 			return jout, nil
 		}
