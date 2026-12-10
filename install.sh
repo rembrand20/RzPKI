@@ -37,6 +37,13 @@ grep -q "^$SVC_USER:" /etc/subuid || usermod --add-subuids 200000-265535 --add-s
 loginctl enable-linger "$SVC_USER"
 for i in $(seq 1 20); do [[ -d /run/user/$UID_SVC ]] && break; sleep 0.5; done
 
+say "Journal op schijf (dan kan '$SVC_USER' de logs van zijn eigen containers lezen)"
+if [[ ! -d /var/log/journal ]]; then
+  mkdir -p /var/log/journal
+  systemd-tmpfiles --create --prefix /var/log/journal >/dev/null 2>&1 || true
+  systemctl restart systemd-journald
+fi
+
 say "Rootless containers mogen poort 80/443 gebruiken"
 echo "net.ipv4.ip_unprivileged_port_start=80" > /etc/sysctl.d/90-rzpki.conf
 sysctl -q --system
