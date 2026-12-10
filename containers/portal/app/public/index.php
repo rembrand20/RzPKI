@@ -8,6 +8,7 @@ require __DIR__ . '/../src/Agent.php';
 require __DIR__ . '/../src/StepCa.php';
 require __DIR__ . '/../src/Crypto.php';
 require __DIR__ . '/../src/Services.php';
+require __DIR__ . '/../src/Bundle.php';
 require __DIR__ . '/../views/_ui.php';
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
@@ -431,6 +432,57 @@ route('GET', '/certs/([0-9a-f]+)/(pem|der|fullchain)', function (string $hex, st
         default => App::download($c['pem'], "$name.pem", 'application/x-pem-file'),
     };
 });
+route('POST', '/certs/([0-9a-f]+)/download', function (string $hex) {
+    App::checkCsrf();
+    App::require();
+    $c = Certs::find($hex) ?? throw new HttpError(404, 'Certificaat niet gevonden');
+    $o = Bundle::options(false);
+    $name = Bundle::safeName($c['cn']);
+    $pw = is_string($_POST['pfx_password'] ?? null) ? $_POST['pfx_password'] : '';
+    App::audit('cert_downloaded', "{$c['cn']} {$c['serial_hex']}");
+    Bundle::send(Bundle::files($name, $c['pem'], null, $pw, $o), "$name.zip", "{$c['cn']} ({$c['serial_hex']})", false);
+});
+route('POST', '/certs/download', function () {
+    App::checkCsrf();
+    App::require();
+    $want = array_unique(array_filter((array)($_POST['serials'] ?? []), fn($x) => is_string($x) && preg_match('/^[0-9a-f]{1,64}$/', $x)));
+    if (!$want) {
+        throw new HttpError(400, 'Selecteer minstens één certificaat.');
+    }
+    if (count($want) > Bundle::MAX_BULK) {
+        throw new HttpError(400, 'Maximaal ' . Bundle::MAX_BULK . ' certificaten per download.');
+    }
+    $o = Bundle::options(false);
+    $pw = is_string($_POST['pfx_password'] ?? null) ? $_POST['pfx_password'] : '';
+    $byHex = [];
+    foreach (Certs::all() as $c) {
+        $byHex[$c['serial_hex']] = $c;
+    }
+    $files = [];
+    $used = [];
+    foreach ($want as $hex) {
+        $c = $byHex[ltrim($hex, '0')] ?? null;
+        if (!$c) {
+            continue;
+        }
+        $dir = Bundle::safeName($c['cn']);
+        if (isset($used[$dir])) {
+            $dir .= '_' . substr($c['serial_hex'], 0, 8);
+        }
+        $used[$dir] = true;
+        foreach (Bundle::files(Bundle::safeName($c['cn']), $c['pem'], null, $pw, $o) as $n => $body) {
+            $files["$dir/$n"] = $body;
+        }
+    }
+    if (!$files) {
+        throw new HttpError(404, 'Geen van de gekozen certificaten gevonden.');
+    }
+    App::audit('certs_downloaded', count($used) . ' certificaten: ' . implode(', ', array_keys($used)));
+    $files['LEESMIJ.txt'] = "RzPKI - " . count($used) . " certificaten\r\n\r\nEen map per certificaat. Privesleutels zitten hier niet in;\r\n"
+        . "die download je eenmalig per aanvraag in het portal.\r\n";
+    header('Cache-Control: no-store');
+    App::download(Crypto::zip($files), 'rzpki-certificaten-' . date('Ymd-His') . '.zip', 'application/zip');
+});
 const REVOKE_REASONS = [0 => 'Niet gespecificeerd', 1 => 'Sleutel gecompromitteerd', 3 => 'Eigenaar gewijzigd',
     4 => 'Vervangen', 5 => 'Niet meer in gebruik'];
 route('POST', '/certs/([0-9a-f]+)/revoke', function (string $hex) {
@@ -534,64 +586,46 @@ route('GET', '/requests/(\d+)/(cert|fullchain)', function (string $id, string $w
         $name . ($what === 'cert' ? '.pem' : '-fullchain.pem'), 'application/x-pem-file');
 });
 /**
- * Eenmalige download van certificaat + privésleutel (PFX of ZIP met PEM-bestanden).
- * De sleutel wordt ontsleuteld met het downloadwachtwoord en daarna direct van de server gewist.
+ * Downloaden met schuifjes: certificaat, intermediate, root en eventueel de privésleutel (eenmalig),
+ * in PEM, PFX en/of DER. Met sleutel: ontsleutelen met het downloadwachtwoord en daarna van de server wissen.
  */
 route('POST', '/requests/(\d+)/download', function (string $id) {
     App::checkCsrf();
-    $r = ownRequest((int)$id, true);
-    if ($r['status'] !== 'issued' || !$r['key_file'] || !is_file(App::$data . '/keys/' . basename($r['key_file']))) {
-        throw new HttpError(409, 'Er is geen privésleutel (meer) om te downloaden.');
+    $r = ownRequest((int)$id);
+    if ($r['status'] !== 'issued') {
+        throw new HttpError(409, 'Dit certificaat is nog niet uitgegeven.');
     }
-    if (!isset($_POST['confirm_once'])) {
-        App::flash('Bevestig dat je begrijpt dat de sleutel maar één keer te downloaden is.', 'err');
-        redirect("/requests/$id");
-    }
-    $pw = $_POST['key_password'] ?? '';
-    $keyPem = is_string($pw) ? Crypto::openKey((string)file_get_contents(App::$data . '/keys/' . basename($r['key_file'])), $pw) : null;
-    if ($keyPem === null) {
-        App::audit('key_download_failed', "#$id onjuist wachtwoord");
-        App::flash('Onjuist downloadwachtwoord. De sleutel is niet gewist; probeer het opnieuw.', 'err');
-        redirect("/requests/$id");
-    }
-    $chain = isset($_POST['chain']);
-    $ica = (string)Pki::publicFile('intermediate.crt.pem');
-    $root = (string)Pki::publicFile('root.crt.pem');
-    $cert = trim($r['cert_pem']) . "\n";
-    $name = preg_replace('/[^A-Za-z0-9._-]/', '_', $r['cn']);
-    if (post('format') === 'pem') {
-        $files = ["$name.key" => $keyPem, "$name.crt" => $cert];
-        if ($chain) {
-            $files += [
-                "$name.fullchain.pem" => $cert . trim($ica) . "\n",
-                "$name.chain.pem" => trim($ica) . "\n" . trim($root) . "\n",
-                "$name.bundle.pem" => trim($keyPem) . "\n" . $cert . trim($ica) . "\n" . trim($root) . "\n",
-                'rzpki-root.crt' => trim($root) . "\n",
-            ];
+    $u = App::user();
+    $keyPath = $r['key_file'] ? App::$data . '/keys/' . basename($r['key_file']) : '';
+    $keyAllowed = $keyPath !== '' && is_file($keyPath) && ($r['requester'] === $u['username'] || $u['role'] === 'admin');
+    $o = Bundle::options($keyAllowed);
+    $pwField = $o['key'] ? 'key_password' : 'pfx_password';
+    $pw = is_string($_POST[$pwField] ?? null) ? $_POST[$pwField] : '';
+    $keyPem = null;
+    if ($o['key']) {
+        if (!isset($_POST['confirm_once'])) {
+            App::flash('Bevestig dat je begrijpt dat de sleutel maar één keer te downloaden is.', 'err');
+            redirect("/requests/$id");
         }
-        $files['LEESMIJ.txt'] = "RzPKI - $name (aanvraag #$id)\r\n\r\n"
-            . "$name.key            privesleutel (onversleuteld!) - bewaar veilig, chmod 600\r\n"
-            . "$name.crt            certificaat\r\n"
-            . ($chain ? "$name.fullchain.pem  certificaat + intermediate (nginx, Home Assistant, Caddy)\r\n"
-                . "$name.chain.pem      intermediate + root\r\n"
-                . "$name.bundle.pem     sleutel + certificaat + intermediate + root\r\n"
-                . "rzpki-root.crt       root CA (in de trust store zetten)\r\n" : '')
-            . "\r\nDe privesleutel staat niet meer op de RzPKI-server en is niet opnieuw te downloaden.\r\n";
-        $body = Crypto::zip($files);
-        $fn = "$name.zip";
-        $mime = 'application/zip';
-    } else {
-        // PFX: AES-256 + SHA-256 (Windows Server 2019 / Windows 10 1709 en nieuwer), zelfde wachtwoord
-        $body = Crypto::pfx($r['cert_pem'], $keyPem, $chain ? [trim($ica) . "\n", trim($root) . "\n"] : [], $pw, $r['cn']);
-        $fn = "$name.pfx";
-        $mime = 'application/x-pkcs12';
+        $keyPem = Crypto::openKey((string)file_get_contents($keyPath), $pw);
+        if ($keyPem === null) {
+            App::audit('key_download_failed', "#$id onjuist wachtwoord");
+            App::flash('Onjuist downloadwachtwoord. De sleutel is niet gewist; probeer het opnieuw.', 'err');
+            redirect("/requests/$id");
+        }
     }
-    sodium_memzero($keyPem);
-    Requests::deleteKey($r);
-    App::$db->prepare('UPDATE requests SET key_downloaded_at = ? WHERE id = ?')->execute([time(), (int)$id]);
-    App::audit('key_downloaded', "#$id " . (post('format') === 'pem' ? 'zip' : 'pfx') . ($chain ? ' met chain' : '') . ' - sleutel van server gewist');
-    header('Cache-Control: no-store');
-    App::download($body, $fn, $mime);
+    $name = Bundle::safeName($r['cn']);
+    $files = Bundle::files($name, $r['cert_pem'], $keyPem, $pw, $o);
+    $what = implode(',', array_keys(array_filter($o)));
+    if ($keyPem !== null) {
+        sodium_memzero($keyPem);
+        Requests::deleteKey($r);
+        App::$db->prepare('UPDATE requests SET key_downloaded_at = ? WHERE id = ?')->execute([time(), (int)$id]);
+        App::audit('key_downloaded', "#$id ($what) - sleutel van server gewist");
+    } else {
+        App::audit('cert_downloaded', "#$id ($what)");
+    }
+    Bundle::send($files, "$name.zip", "$name (aanvraag #$id)", $o['key']);
 });
 route('POST', '/requests/(\d+)/delete-key', function (string $id) {
     App::checkCsrf();

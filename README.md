@@ -77,8 +77,9 @@ Bijwerken: `cd /opt/rzpki && sudo git pull && sudo ./install.sh --update`. Je da
 - Na goedkeuring download je hem **één keer**:
   - als **PFX** (AES-256/SHA-256, Windows Server 2019+), met hetzelfde wachtwoord;
   - of als **PEM-zip**.
-- Met het vinkje **Volledige keten** komen het intermediate- en root-certificaat erbij (PFX), of `fullchain.pem`, `chain.pem` en `bundle.pem` (zip).
-- Direct na de download wordt de sleutel van de server gewist. Een tweede download kan niet.
+- Met schuifjes kies je **wat** (certificaat, intermediate, root, privésleutel) en **in welk formaat** (PEM, PFX, DER; meerdere tegelijk mag, met PEM los of samengevoegd tot `fullchain.pem`). De lijst "Je krijgt" laat vooraf precies zien welke bestanden je ontvangt; meerdere bestanden komen in één ZIP met een LEESMIJ. Je laatste keuze wordt in de browser onthouden.
+- De sleutel kan als PEM (onversleuteld of PKCS#8-versleuteld met het downloadwachtwoord) en/of in de PFX. Zet in één keer alle formaten aan die je nodig hebt: direct na de download wordt de sleutel van de server gewist. Een tweede download kan niet.
+- Certificaten zonder sleutel download je zo vaak je wilt, ook vanaf de certificaatpagina. In **Certificaten** kun je er meerdere aanvinken: één ZIP met een map per certificaat. Privésleutels gaan daar bewust niet mee (elk heeft een eigen wachtwoord en kan maar één keer).
 
 ## Certificaten krijgen
 

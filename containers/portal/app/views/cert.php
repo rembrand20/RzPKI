@@ -11,12 +11,12 @@
   <?php if ($c['status'] === 'revoked'): ?><dt>Ingetrokken</dt><dd><?= fmt_ts($c['revoked_at']) ?> · <?= e($c['revoke_reason']) ?></dd><?php endif; ?>
   <dt>SHA-256</dt><dd class="mono small"><?= e($info['sha256']) ?></dd>
 </dl>
-<div class="actions">
-  <a class="btn" href="/certs/<?= e($c['serial_hex']) ?>/pem">PEM</a>
-  <a class="btn" href="/certs/<?= e($c['serial_hex']) ?>/fullchain">Fullchain</a>
-  <a class="btn" href="/certs/<?= e($c['serial_hex']) ?>/der">DER (.cer)</a>
-  <?php if ($req): ?><a class="btn primary" href="/requests/<?= (int)$req['id'] ?>">Aanvraag / PFX →</a><?php endif; ?>
-</div></div>
+<h3>Downloaden</h3>
+<form method="post" action="/certs/<?= e($c['serial_hex']) ?>/download"><?= csrf_field() ?>
+  <?php download_panel('cert', Bundle::safeName($c['cn']), false, $c['cn'] . ' · geldig tot ' . fmt_ts($info['not_after'], false)); ?>
+  <div class="actions"><button class="primary" data-dl-go>Downloaden</button>
+  <?php if ($req): ?><a class="btn" href="/requests/<?= (int)$req['id'] ?>">Aanvraag / sleutel →</a><?php endif; ?></div>
+</form></div>
 <?php if ($c['status'] === 'valid' && App::can('approver')): ?>
 <div class="card"><h2>Intrekken</h2>
 <form method="post" action="/certs/<?= e($c['serial_hex']) ?>/revoke" class="row end"><?= csrf_field() ?>

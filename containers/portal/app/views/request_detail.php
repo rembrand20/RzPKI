@@ -28,32 +28,17 @@
 <div class="card"><h2>Certificaat</h2>
   <dl class="small"><dt>Serial</dt><dd class="mono"><a href="/certs/<?= e($info['serial_hex']) ?>"><?= e($info['serial_hex']) ?></a></dd>
   <dt>Geldig tot</dt><dd><?= fmt_ts($info['not_after']) ?></dd><dt>Gebruik</dt><dd><?= e($info['eku']) ?></dd></dl>
-  <div class="actions">
-    <a class="btn" href="/requests/<?= (int)$r['id'] ?>/cert">Certificaat (PEM)</a>
-    <a class="btn" href="/requests/<?= (int)$r['id'] ?>/fullchain">Fullchain (PEM)</a>
-  </div>
   <?php if (!empty($r['key_downloaded_at'])): ?>
   <div class="flash warn">De privésleutel is op <?= fmt_ts((int)$r['key_downloaded_at']) ?> gedownload en daarna van de server gewist.
     Hij is <b>niet opnieuw te downloaden</b>. Controleer dat je het bestand veilig hebt opgeslagen. Kwijt? Trek dit certificaat in en vraag een nieuw aan.</div>
   <?php endif; ?>
-  <?php if ($hasKey && $own): ?>
-  <h3>Sleutel + certificaat downloaden (eenmalig)</h3>
-  <div class="flash err"><b>Let op: dit kan maar één keer.</b> Direct na het downloaden wordt de privésleutel van de server gewist.
-    Sla het bestand meteen op een veilige plek op (bijv. je wachtwoordkluis of de doelserver).</div>
-  <form method="post" action="/requests/<?= (int)$r['id'] ?>/download" data-reload-after-submit><?= csrf_field() ?>
-    <div class="row">
-      <div><label>Formaat</label><div class="radio">
-        <label><input type="radio" name="format" value="pfx" checked> PFX / PKCS#12 <span class="hint">Windows, IIS, PowerShell (Server 2019+)</span></label>
-        <label><input type="radio" name="format" value="pem"> ZIP met PEM-bestanden <span class="hint">Linux, nginx, Home Assistant</span></label>
-      </div></div>
-      <div><label>Downloadwachtwoord <span class="hint">gekozen bij de aanvraag; ook het PFX-wachtwoord</span></label>
-        <input type="password" name="key_password" required autocomplete="off"></div>
-    </div>
-    <label class="check"><input type="checkbox" name="chain" checked> Chain toevoegen (intermediate + root CA)</label>
-    <label class="check"><input type="checkbox" name="confirm_once" required> Ik begrijp dat de privésleutel hierna niet opnieuw te downloaden is</label>
-    <div class="actions"><button class="primary">Eenmalig downloaden</button></div>
+  <h3>Downloaden</h3>
+  <form method="post" action="/requests/<?= (int)$r['id'] ?>/download"<?= ($hasKey && $own) ? ' data-reload-after-submit' : '' ?>><?= csrf_field() ?>
+    <?php download_panel('request', Bundle::safeName($r['cn']), $hasKey && $own, $r['cn'] . ' · geldig tot ' . fmt_ts($info['not_after'], false)); ?>
+    <div class="actions"><button class="primary" data-dl-go>Downloaden</button></div>
   </form>
-  <form method="post" action="/requests/<?= (int)$r['id'] ?>/delete-key" class="actions"><?= csrf_field() ?>
+  <?php if ($hasKey && $own): ?>
+  <form method="post" action="/requests/<?= (int)$r['id'] ?>/delete-key" class="actions" data-confirm="Privésleutel wissen zonder te downloaden? Dit kan niet ongedaan worden."><?= csrf_field() ?>
     <button class="sm danger">Sleutel wissen zonder downloaden</button> <span class="small mute">Bijv. als je het wachtwoord kwijt bent.</span></form>
   <?php endif; ?>
   <?php if ($r['kind'] === 'code'): ?>

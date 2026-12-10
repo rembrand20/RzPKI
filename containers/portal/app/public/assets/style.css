@@ -59,3 +59,19 @@ ol.steps li.fail{color:var(--err);font-weight:600}ol.steps li.fail::marker{conte
 .card.inner{background:transparent;margin:12px 0}
 textarea.mono{font-family:var(--mono);font-size:12px}
 [hidden]{display:none!important}
+/* downloadpaneel met schuifjes */
+.dl .cols{display:grid;grid-template-columns:1fr 1fr;gap:0 24px}@media (max-width:760px){.dl .cols{grid-template-columns:1fr}}
+.dl .sub{font-size:12px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:var(--mute);margin:0 0 2px}
+.sw{display:flex;align-items:center;gap:12px;padding:9px 0;border-bottom:1px solid var(--line);margin:0;font-weight:400;cursor:pointer}
+.sw:last-child{border-bottom:0}.sw .t{flex:1}.sw .t b{display:block;font-size:14px}.sw .t span{font-size:13px;color:var(--mute)}
+.tg{position:relative;width:42px;height:24px;flex:none}.tg input{position:absolute;opacity:0;width:100%;height:100%;margin:0;cursor:pointer}
+.tg i{position:absolute;inset:0;background:var(--line);border-radius:12px;transition:.15s;pointer-events:none}
+.tg i:before{content:"";position:absolute;left:3px;top:3px;width:18px;height:18px;border-radius:50%;background:#fff;transition:.15s;box-shadow:0 1px 2px #0003}
+.tg input:checked+i{background:var(--brand)}.tg input:checked+i:before{transform:translateX(18px)}
+.tg input:focus-visible+i{outline:2px solid var(--brand);outline-offset:2px}
+.once{display:inline-block;font-size:11px;font-weight:700;padding:1px 7px;border-radius:9px;background:var(--err-bg);color:var(--err);margin-left:6px;vertical-align:1px}
+.files{font-family:var(--mono);font-size:13px;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px 14px;margin:0}
+.files li{list-style:none;padding:2px 0}.files li:before{content:"📄 "}.files li.k:before{content:"🔑 "}.files li.z{font-weight:700}.files li.z:before{content:"🗜 "}
+.files li.d:before{content:"📁 "}.files li.in{margin-left:18px}.files li.in2{margin-left:36px}.files .tag{font-size:11px;color:var(--mute);margin-left:8px}
+th.ck,td.ck{width:32px}tr.sel td{background:color-mix(in srgb,var(--brand) 8%,transparent)}
+.card.bulk{border-color:var(--brand)}
