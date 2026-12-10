@@ -32,5 +32,10 @@ $hints = ['fqdn' => 'Maak in AdGuard een DNS-rewrite naar deze server. Wordt de 
 <div class="card"><h2>Goedkeuring</h2>
   <label class="check"><input type="checkbox" name="allow_self_approve" <?= $s['allow_self_approve'] === '1' ? 'checked' : '' ?>> Goedkeurders mogen hun eigen aanvragen goedkeuren (uit = vier-ogenprincipe)</label>
 </div>
+<div class="card"><h2>Inloggen</h2>
+  <label class="check"><input type="checkbox" name="mfa_admins" <?= $s['mfa_admins'] === '1' ? 'checked' : '' ?>> Tweestapsverificatie (passkey of authenticator-app) verplicht voor beheerders</label>
+  <label class="check"><input type="checkbox" name="mfa_all" <?= $s['mfa_all'] === '1' ? 'checked' : '' ?>> Verplicht voor alle gebruikers</label>
+  <p class="hint">Wie het verplicht is maar nog niet heeft ingesteld, gaat na het inloggen eerst naar zijn accountpagina om het in te stellen.</p>
+</div>
 <div class="actions"><button class="primary">Opslaan</button> <button name="go" value="pki">Opslaan en naar PKI-installatie →</button></div>
 </form>

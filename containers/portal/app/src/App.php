@@ -16,6 +16,7 @@ final class App
         'ica_cn' => 'RzPKI Issuing CA', 'ica_days' => '3650', 'ica_key' => 'rsa3072',
         'acme_days' => '90', 'web_days' => '397', 'client_days' => '397', 'code_days' => '1095',
         'allow_self_approve' => '1',
+        'mfa_admins' => '1', 'mfa_all' => '0',
         // status (niet via instellingen-formulier)
         'root_installed' => '0', 'root_pem' => '', 'ica_installed' => '0', 'ica_pem' => '',
     ];
@@ -57,14 +58,24 @@ final class App
             "CREATE TABLE IF NOT EXISTS tokens (id $ai, username VARCHAR(32), name VARCHAR(64), token_hash CHAR(64),
                 auto_approve TINYINT DEFAULT 0, last_used INT, created_at INT)",
             "CREATE TABLE IF NOT EXISTS audit (id $ai, ts INT, username VARCHAR(32), action VARCHAR(64), detail $text, ip VARCHAR(64))",
+            "CREATE TABLE IF NOT EXISTS passkeys (id $ai, username VARCHAR(32) NOT NULL, cred_id VARCHAR(512) NOT NULL, pubkey $text,
+                alg INT, sign_count BIGINT DEFAULT 0, name VARCHAR(64), created_at INT, last_used INT)",
+            "CREATE TABLE IF NOT EXISTS recovery_codes (id $ai, username VARCHAR(32) NOT NULL, code_hash CHAR(64) NOT NULL,
+                created_at INT, used_at INT)",
         ];
         foreach ($stmts as $s) {
             self::$db->exec($s);
         }
-        try { // kolom toegevoegd in een latere versie
-            self::$db->exec('ALTER TABLE requests ADD COLUMN key_downloaded_at INT');
-        } catch (\PDOException) {
-            // bestaat al
+        // kolommen toegevoegd in latere versies
+        foreach (['requests' => ['key_downloaded_at INT'],
+                  'users' => ['totp_secret VARCHAR(255)', 'totp_last BIGINT', 'wa_handle VARCHAR(64)']] as $tbl => $cols) {
+            foreach ($cols as $col) {
+                try {
+                    self::$db->exec("ALTER TABLE $tbl ADD COLUMN $col");
+                } catch (\PDOException) {
+                    // bestaat al
+                }
+            }
         }
         self::removePlainKeys();
         try {
@@ -171,16 +182,40 @@ final class App
         return $u && ($u['role'] === 'admin' || in_array($u['role'], $roles, true));
     }
 
+    /** Zet een route aan die ook werkt als de verplichte 2FA nog niet is ingesteld (account-pagina). */
+    public static bool $mfaSetupRoute = false;
+
     public static function require(string ...$roles): array
     {
         $u = self::user();
         if (!$u) {
             throw new Redirect('/login?next=' . urlencode($_SERVER['REQUEST_URI'] ?? '/'));
         }
+        if (!self::$mfaSetupRoute && !empty($_SESSION['user']) && self::mfaMissing()) {
+            self::flash('Stel eerst tweestapsverificatie in: een authenticator-app of een passkey. Dit is verplicht voor je account.', 'warn');
+            throw new Redirect('/account');
+        }
         if ($roles && !self::can(...$roles)) {
             throw new HttpError(403, 'Je hebt hier geen rechten voor.');
         }
         return $u;
+    }
+
+    /** Ingelogd via de sessie, 2FA verplicht, maar nog geen tweede factor ingesteld. */
+    public static function mfaMissing(): bool
+    {
+        $u = self::user();
+        return $u && !empty($_SESSION['user']) && Mfa::required($u) && !Mfa::enabled($u['username']);
+    }
+
+    /** Rondt een geslaagde login af (wachtwoord, wachtwoord + 2FA, of passkey). */
+    public static function login(array $u, string $method, string $next = '/'): string
+    {
+        session_regenerate_id(true);
+        $_SESSION = ['user' => $u['username'], 'auth' => $method, 'last' => time()];
+        self::$user = null;
+        self::audit('login', $method, $u['username']);
+        return str_starts_with($next, '/') && !str_starts_with($next, '//') ? $next : '/';
     }
 
     public static function getUser(string $name): ?array

@@ -81,6 +81,19 @@ Bijwerken: `cd /opt/rzpki && sudo git pull && sudo ./install.sh --update`. Je da
 - De sleutel kan als PEM (onversleuteld of PKCS#8-versleuteld met het downloadwachtwoord) en/of in de PFX. Zet in één keer alle formaten aan die je nodig hebt: direct na de download wordt de sleutel van de server gewist. Een tweede download kan niet.
 - Certificaten zonder sleutel download je zo vaak je wilt, ook vanaf de certificaatpagina. In **Certificaten** kun je er meerdere aanvinken: één ZIP met een map per certificaat. Privésleutels gaan daar bewust niet mee (elk heeft een eigen wachtwoord en kan maar één keer).
 
+## Tweestapsverificatie en passkeys
+
+- **Passkey** (Face ID, Touch ID, Windows Hello, YubiKey): inloggen zonder wachtwoord. De passkey is zelf al
+  twee factoren (apparaat + vingerafdruk/pincode) en is niet te phishen. Werkt alleen via `https://<fqdn>`;
+  na het wijzigen van de FQDN werken bestaande passkeys niet meer.
+- **Authenticator-app** (TOTP): na het wachtwoord een code van 6 cijfers. QR-code wordt in het portal zelf
+  gemaakt. Het geheim staat versleuteld in de database (sleutel `mfa.key` in het portal-volume).
+- **Herstelcodes**: 10 eenmalige codes, maar één keer getoond.
+- Standaard **verplicht voor beheerders** (Instellingen → Inloggen; ook voor iedereen in te stellen).
+  Telefoon kwijt? Een beheerder kan bij Gebruikers de 2FA van iemand wissen.
+- API-tokens (CLI, ACME, scripts) werken los van 2FA. Klopt de klok van de server niet, dan werken
+  app-codes niet: Rocky regelt dat met `chronyd`.
+
 ## Certificaten krijgen
 
 | Manier | Voor | Goedkeuring |

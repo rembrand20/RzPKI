@@ -10,6 +10,8 @@ require __DIR__ . '/../src/Crypto.php';
 require __DIR__ . '/../src/Services.php';
 require __DIR__ . '/../src/Bundle.php';
 require __DIR__ . '/../src/Brand.php';
+require __DIR__ . '/../src/Qr.php';
+require __DIR__ . '/../src/Mfa.php';
 require __DIR__ . '/../views/_ui.php';
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
@@ -89,6 +91,10 @@ route('POST', '/setup', function () {
         session_regenerate_id(true);
         $_SESSION['user'] = $u;
         App::audit('setup_admin_created', '', $u);
+        if (Mfa::required(App::getUser($u))) {
+            App::flash('Beheerder aangemaakt. Stel eerst tweestapsverificatie in (verplicht voor beheerders); daarna de PKI-instellingen.');
+            redirect('/account');
+        }
         App::flash('Beheerder aangemaakt. Vul nu de PKI-instellingen in.');
         redirect('/settings');
     }
@@ -98,15 +104,41 @@ route('GET', '/login', function () {
     if (App::userCount() === 0) {
         redirect('/setup');
     }
-    App::view('login', ['next' => $_GET['next'] ?? '/']);
+    $next = $_GET['next'] ?? '/';
+    App::view('login', ['next' => is_string($next) ? $next : '/', 'pkOk' => Mfa::passkeysUsable()]);
 });
+/** Te veel mislukte pogingen vanaf dit IP (wachtwoord of passkey) in de afgelopen 5 minuten? */
+function login_blocked(): bool
+{
+    $st = App::$db->prepare("SELECT COUNT(*) FROM audit WHERE action = 'login_failed' AND ip = ? AND ts > ?");
+    $st->execute([$_SERVER['REMOTE_ADDR'] ?? '', time() - 300]);
+    return (int)$st->fetchColumn() >= 8;
+}
+
+/** Te veel foute codes voor deze gebruiker in de afgelopen 15 minuten? */
+function mfa_blocked(string $user): bool
+{
+    $st = App::$db->prepare("SELECT COUNT(*) FROM audit WHERE action = 'mfa_failed' AND username = ? AND ts > ?");
+    $st->execute([$user, time() - 900]);
+    return (int)$st->fetchColumn() >= 6;
+}
+
+/** Gebruiker die het wachtwoord goed had en nu de tweede stap moet doen (max. 5 minuten). */
+function mfa_pending(): ?array
+{
+    $p = $_SESSION['mfa_pending'] ?? null;
+    if (!$p || time() - $p['ts'] > 300) {
+        return null;
+    }
+    $u = App::getUser($p['user']);
+    return ($u && $u['active']) ? $u : null;
+}
+
 route('POST', '/login', function () {
     App::checkCsrf();
     $ip = $_SERVER['REMOTE_ADDR'] ?? '';
     // Per IP tellen (via de audit-log), niet per sessie: een sessiecookie kan een aanvaller gewoon weggooien.
-    $st = App::$db->prepare("SELECT COUNT(*) FROM audit WHERE action = 'login_failed' AND ip = ? AND ts > ?");
-    $st->execute([$ip, time() - 300]);
-    if ((int)$st->fetchColumn() >= 8) {
+    if (login_blocked()) {
         App::flash('Te veel mislukte pogingen, wacht 5 minuten.', 'err');
         redirect('/login');
     }
@@ -116,22 +148,216 @@ route('POST', '/login', function () {
         App::flash('Onjuiste gebruikersnaam of wachtwoord', 'err');
         redirect('/login');
     }
-    session_regenerate_id(true);
-    $_SESSION = ['user' => $u['username']];
-    App::audit('login', $ip, $u['username']);
-    $next = post('next', '/');
-    redirect(str_starts_with($next, '/') && !str_starts_with($next, '//') ? $next : '/');
+    if (Mfa::enabled($u['username'])) {
+        session_regenerate_id(true);
+        $_SESSION = ['mfa_pending' => ['user' => $u['username'], 'ts' => time(), 'next' => post('next', '/')], 'last' => time()];
+        redirect('/login/2fa');
+    }
+    redirect(App::login($u, 'wachtwoord', post('next', '/')));
 });
+route('GET', '/login/2fa', function () {
+    $u = mfa_pending() ?? throw new Redirect('/login');
+    if (mfa_blocked($u['username'])) {
+        unset($_SESSION['mfa_pending']);
+        App::flash('Te veel foute codes. Wacht 15 minuten en log opnieuw in.', 'err');
+        redirect('/login');
+    }
+    App::view('login_2fa', ['mfa' => Mfa::status($u['username']), 'pkOk' => Mfa::passkeysUsable()]);
+});
+route('POST', '/login/2fa', function () {
+    App::checkCsrf();
+    $u = mfa_pending();
+    if (!$u) {
+        App::flash('De inlogpoging is verlopen. Log opnieuw in.', 'err');
+        redirect('/login');
+    }
+    $name = $u['username'];
+    if (mfa_blocked($name)) {
+        unset($_SESSION['mfa_pending']);
+        App::flash('Te veel foute codes. Wacht 15 minuten en log opnieuw in.', 'err');
+        redirect('/login');
+    }
+    $recovery = post('method') === 'recovery';
+    $ok = $recovery ? Mfa::useRecoveryCode($name, post('code')) : Mfa::checkTotp($name, post('code'));
+    if (!$ok) {
+        App::audit('mfa_failed', $recovery ? 'herstelcode' : 'app-code', $name);
+        App::flash($recovery ? 'Deze herstelcode klopt niet of is al gebruikt.' : 'Deze code klopt niet. Wacht op een nieuwe code in je app en probeer opnieuw.', 'err');
+        redirect('/login/2fa');
+    }
+    $next = $_SESSION['mfa_pending']['next'] ?? '/';
+    $to = App::login($u, $recovery ? 'wachtwoord + herstelcode' : 'wachtwoord + app-code', $next);
+    if ($recovery) {
+        $left = Mfa::status($name)['codes'];
+        App::flash("Ingelogd met een herstelcode. Je hebt er nog $left over." . ($left <= 3 ? ' Maak nieuwe herstelcodes aan op je accountpagina.' : ''), $left <= 3 ? 'warn' : 'ok');
+    }
+    redirect($to);
+});
+
+// ---- passkeys: inloggen (zonder wachtwoord, of als tweede stap) en toevoegen
+route('GET', '/webauthn/login', function () {
+    $pending = mfa_pending();
+    App::json(Mfa::loginOptions($pending['username'] ?? null));
+});
+route('POST', '/webauthn/login', function () {
+    App::checkCsrf();
+    if (login_blocked()) {
+        App::json(['error' => 'Te veel mislukte pogingen, wacht 5 minuten.'], 429);
+    }
+    $pending = mfa_pending();
+    try {
+        $name = Mfa::loginVerify(post('id'), post('clientDataJSON'), post('authenticatorData'), post('signature'),
+            $pending['username'] ?? null);
+    } catch (HttpError $e) {
+        App::audit('login_failed', $_SERVER['REMOTE_ADDR'] ?? '', 'passkey');
+        App::json(['error' => $e->getMessage()], $e->status);
+    }
+    $u = App::getUser($name);
+    if (!$u || !$u['active']) {
+        App::json(['error' => 'Dit account is uitgeschakeld.'], 403);
+    }
+    $next = $pending ? ($_SESSION['mfa_pending']['next'] ?? '/') : post('next', '/');
+    App::json(['ok' => true, 'next' => App::login($u, $pending ? 'wachtwoord + passkey' : 'passkey', $next)]);
+});
+route('GET', '/webauthn/register', function () {
+    App::$mfaSetupRoute = true;
+    $u = App::require();
+    App::json(Mfa::registerOptions($u));
+});
+route('POST', '/webauthn/register', function () {
+    App::checkCsrf();
+    App::$mfaSetupRoute = true;
+    $u = App::require();
+    $first = !Mfa::enabled($u['username']);
+    try {
+        Mfa::registerVerify($u, post('clientDataJSON'), post('attestationObject'), post('name'));
+    } catch (HttpError $e) {
+        App::json(['error' => $e->getMessage()], $e->status);
+    }
+    App::audit('passkey_added', mb_substr(post('name'), 0, 64));
+    if ($first) {
+        $_SESSION['new_codes'] = Mfa::newRecoveryCodes($u['username']);
+        App::json(['ok' => true, 'next' => '/account/herstelcodes']);
+    }
+    App::flash('Passkey toegevoegd. Je kunt er nu mee inloggen.');
+    App::json(['ok' => true, 'next' => '/account']);
+});
+
 route('GET', '/logout', function () {
     session_destroy();
     redirect('/login');
 });
 route('GET', '/account', function () {
+    App::$mfaSetupRoute = true;
+    $u = App::require();
+    $pending = $_SESSION['totp_pending'] ?? null;
+    App::view('account', [
+        'mfa' => Mfa::status($u['username']),
+        'mfaRequired' => Mfa::required($u),
+        'passkeys' => Mfa::passkeys($u['username']),
+        'pkOk' => Mfa::passkeysUsable(),
+        'totpSetup' => $pending ? ['secret' => $pending, 'qr' => Qr::svg(Mfa::totpUri($u['username'], $pending), 5)] : null,
+    ]);
+});
+/** Laatste tweede factor weghalen terwijl 2FA verplicht is? */
+function mfa_would_be_empty(array $u, bool $removeTotp, int $removePasskeys): bool
+{
+    $s = Mfa::status($u['username']);
+    $left = ($s['totp'] && !$removeTotp ? 1 : 0) + $s['passkeys'] - $removePasskeys;
+    return Mfa::required($u) && $left <= 0;
+}
+route('POST', '/account/totp/start', function () {
+    App::checkCsrf();
+    App::$mfaSetupRoute = true;
     App::require();
-    App::view('account');
+    $_SESSION['totp_pending'] = Mfa::newTotpSecret();
+    redirect('/account#totp');
+});
+route('POST', '/account/totp/cancel', function () {
+    App::checkCsrf();
+    App::$mfaSetupRoute = true;
+    App::require();
+    unset($_SESSION['totp_pending']);
+    redirect('/account');
+});
+route('POST', '/account/totp/enable', function () {
+    App::checkCsrf();
+    App::$mfaSetupRoute = true;
+    $u = App::require();
+    $secret = $_SESSION['totp_pending'] ?? '';
+    $step = $secret !== '' ? Mfa::totpStep($secret, post('code')) : null;
+    if ($step === null) {
+        App::flash('De code klopt niet. Controleer of de tijd op je telefoon klopt en probeer de volgende code.', 'err');
+        redirect('/account#totp');
+    }
+    $first = !Mfa::enabled($u['username']);
+    Mfa::enableTotp($u['username'], $secret, $step);
+    unset($_SESSION['totp_pending']);
+    App::audit('totp_enabled');
+    if ($first) {
+        $_SESSION['new_codes'] = Mfa::newRecoveryCodes($u['username']);
+        redirect('/account/herstelcodes');
+    }
+    App::flash('Authenticator-app gekoppeld.');
+    redirect('/account');
+});
+route('POST', '/account/totp/disable', function () {
+    App::checkCsrf();
+    App::$mfaSetupRoute = true;
+    $u = App::require();
+    if (!password_verify(post('password'), $u['pwhash'])) {
+        App::flash('Wachtwoord klopt niet', 'err');
+    } elseif (mfa_would_be_empty($u, true, 0)) {
+        App::flash('Tweestapsverificatie is verplicht voor je account. Voeg eerst een passkey toe voor je de app ontkoppelt.', 'err');
+    } else {
+        Mfa::disableTotp($u['username']);
+        App::audit('totp_disabled');
+        App::flash('Authenticator-app ontkoppeld.');
+    }
+    redirect('/account');
+});
+route('POST', '/account/passkey/(\d+)/delete', function (string $id) {
+    App::checkCsrf();
+    App::$mfaSetupRoute = true;
+    $u = App::require();
+    if (!password_verify(post('password'), $u['pwhash'])) {
+        App::flash('Wachtwoord klopt niet', 'err');
+    } elseif (mfa_would_be_empty($u, false, 1)) {
+        App::flash('Tweestapsverificatie is verplicht voor je account. Koppel eerst de authenticator-app of een andere passkey.', 'err');
+    } elseif (Mfa::deletePasskey($u['username'], (int)$id)) {
+        App::audit('passkey_removed', $id);
+        App::flash('Passkey verwijderd. Verwijder hem ook uit je wachtwoordmanager of sleutelhanger.');
+    }
+    redirect('/account');
+});
+route('POST', '/account/codes', function () {
+    App::checkCsrf();
+    App::$mfaSetupRoute = true;
+    $u = App::require();
+    if (!Mfa::enabled($u['username'])) {
+        redirect('/account');
+    }
+    if (!password_verify(post('password'), $u['pwhash'])) {
+        App::flash('Wachtwoord klopt niet', 'err');
+        redirect('/account');
+    }
+    $_SESSION['new_codes'] = Mfa::newRecoveryCodes($u['username']);
+    App::audit('recovery_codes_renewed');
+    redirect('/account/herstelcodes');
+});
+route('GET', '/account/herstelcodes', function () {
+    App::$mfaSetupRoute = true;
+    App::require();
+    $codes = $_SESSION['new_codes'] ?? null;
+    unset($_SESSION['new_codes']);
+    if (!$codes) {
+        redirect('/account');
+    }
+    header('Cache-Control: no-store');
+    App::view('recovery_codes', ['codes' => $codes]);
 });
 route('POST', '/account', function () {
     App::checkCsrf();
+    App::$mfaSetupRoute = true;
     $u = App::require();
     if (!password_verify(post('current'), $u['pwhash'])) {
         App::flash('Huidig wachtwoord klopt niet', 'err');
@@ -227,6 +453,8 @@ route('POST', '/settings', function () {
         }
     }
     $new['allow_self_approve'] = isset($_POST['allow_self_approve']) ? '1' : '0';
+    $new['mfa_admins'] = isset($_POST['mfa_admins']) ? '1' : '0';
+    $new['mfa_all'] = isset($_POST['mfa_all']) ? '1' : '0';
     if ($errors) {
         foreach ($errors as $e) {
             App::flash($e, 'err');
@@ -726,7 +954,12 @@ route('POST', '/gpg/sign', function () {
 // ====================================================================== gebruikers & tokens
 route('GET', '/users', function () {
     App::require('admin');
-    App::view('users', ['users' => App::$db->query('SELECT * FROM users ORDER BY username')->fetchAll()]);
+    $users = App::$db->query('SELECT * FROM users ORDER BY username')->fetchAll();
+    foreach ($users as &$x) {
+        $x['mfa'] = Mfa::status($x['username']);
+        $x['mfa_required'] = Mfa::required($x);
+    }
+    App::view('users', ['users' => $users]);
 });
 route('POST', '/users', function () {
     App::checkCsrf();
@@ -760,6 +993,11 @@ route('POST', '/users/([a-z0-9._-]+)', function (string $name) {
             redirect('/users');
         }
         App::$db->prepare('UPDATE users SET pwhash = ? WHERE username = ?')->execute([password_hash(post('password'), PASSWORD_DEFAULT), $name]);
+    }
+    if (isset($_POST['mfa_reset']) && Mfa::enabled($name)) {
+        Mfa::reset($name);
+        App::audit('mfa_reset', $name);
+        App::flash("Tweestapsverificatie van $name is gewist. Bij de volgende login moet $name opnieuw instellen" . (Mfa::required(App::getUser($name)) ? '.' : ' (als dat verplicht is).'), 'warn');
     }
     App::audit('user_updated', "$name role=$role active=$active");
     App::flash("Gebruiker $name bijgewerkt");

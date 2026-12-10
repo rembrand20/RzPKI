@@ -172,6 +172,119 @@
     b.addEventListener('click', function () { setTheme(b.getAttribute('data-theme-set')); });
   });
 
+  // ---- Passkeys (WebAuthn)
+  var b64u = {
+    enc: function (buf) {
+      var s = '', b = new Uint8Array(buf);
+      for (var i = 0; i < b.length; i++) { s += String.fromCharCode(b[i]); }
+      return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    },
+    dec: function (str) {
+      var s = atob(str.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((str.length + 3) % 4));
+      var b = new Uint8Array(s.length);
+      for (var i = 0; i < s.length; i++) { b[i] = s.charCodeAt(i); }
+      return b.buffer;
+    }
+  };
+  var pkSupported = !!(window.PublicKeyCredential && navigator.credentials && window.isSecureContext);
+  var csrfToken = function () { var t = document.querySelector('input[name=_token]'); return t ? t.value : ''; };
+  var pkError = function (scope, msg) {
+    var el = (scope.parentNode || document).querySelector('.pk-err');
+    if (el) { el.textContent = msg; el.hidden = !msg; }
+  };
+  var pkMsg = function (e) {
+    if (e && e.name === 'NotAllowedError') { return 'Geannuleerd of verlopen. Probeer het opnieuw.'; }
+    if (e && e.name === 'InvalidStateError') { return 'Deze passkey staat al bij je account.'; }
+    if (e && e.name === 'SecurityError') { return 'Passkeys werken alleen via https op de juiste naam van het portal.'; }
+    return (e && e.message) || 'Er ging iets mis.';
+  };
+  var postForm = function (url, data) {
+    var body = new URLSearchParams();
+    body.append('_token', csrfToken());
+    Object.keys(data).forEach(function (k) { body.append(k, data[k]); });
+    return fetch(url, { method: 'POST', credentials: 'same-origin', body: body })
+      .then(function (r) { return r.json().then(function (j) { if (!r.ok || j.error) { throw new Error(j.error || ('Fout ' + r.status)); } return j; }); });
+  };
+  var getJson = function (url) {
+    return fetch(url, { credentials: 'same-origin', cache: 'no-store' })
+      .then(function (r) { return r.json().then(function (j) { if (!r.ok || j.error) { throw new Error(j.error || ('Fout ' + r.status)); } return j; }); });
+  };
+
+  document.querySelectorAll('[data-passkey-login]').forEach(function (btn) {
+    if (!pkSupported) { return; }
+    btn.hidden = false;
+    btn.addEventListener('click', function () {
+      pkError(btn, ''); btn.disabled = true;
+      getJson('/webauthn/login').then(function (o) {
+        return navigator.credentials.get({ publicKey: {
+          challenge: b64u.dec(o.challenge), rpId: o.rpId, timeout: o.timeout, userVerification: o.userVerification,
+          allowCredentials: (o.allowCredentials || []).map(function (c) { return { type: 'public-key', id: b64u.dec(c.id) }; })
+        } });
+      }).then(function (cred) {
+        return postForm('/webauthn/login', {
+          id: b64u.enc(cred.rawId), clientDataJSON: b64u.enc(cred.response.clientDataJSON),
+          authenticatorData: b64u.enc(cred.response.authenticatorData), signature: b64u.enc(cred.response.signature),
+          next: btn.getAttribute('data-next') || '/'
+        });
+      }).then(function (j) { location.href = j.next || '/'; })
+        .catch(function (e) { pkError(btn, pkMsg(e)); btn.disabled = false; });
+    });
+  });
+
+  document.querySelectorAll('form[data-passkey-register]').forEach(function (f) {
+    if (!pkSupported) {
+      f.hidden = true;
+      var ns = f.parentNode.querySelector('.pk-nosupport'); if (ns) { ns.hidden = false; }
+      return;
+    }
+    f.addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      var btn = f.querySelector('button'); btn.disabled = true; pkError(f, '');
+      getJson('/webauthn/register').then(function (o) {
+        return navigator.credentials.create({ publicKey: {
+          challenge: b64u.dec(o.challenge), rp: o.rp,
+          user: { id: b64u.dec(o.user.id), name: o.user.name, displayName: o.user.displayName },
+          pubKeyCredParams: o.pubKeyCredParams, authenticatorSelection: o.authenticatorSelection,
+          attestation: o.attestation, timeout: o.timeout,
+          excludeCredentials: (o.excludeCredentials || []).map(function (c) { return { type: 'public-key', id: b64u.dec(c.id) }; })
+        } });
+      }).then(function (cred) {
+        return postForm('/webauthn/register', {
+          name: f.querySelector('[name=name]').value,
+          clientDataJSON: b64u.enc(cred.response.clientDataJSON),
+          attestationObject: b64u.enc(cred.response.attestationObject)
+        });
+      }).then(function (j) { location.href = j.next || '/account'; })
+        .catch(function (e) { pkError(f, pkMsg(e)); btn.disabled = false; });
+    });
+  });
+
+  // Kopiëren / opslaan / afdrukken (herstelcodes, TOTP-sleutel)
+  var textOf = function (id) {
+    var el = document.getElementById(id);
+    if (!el) { return ''; }
+    var items = el.querySelectorAll('li');
+    return items.length ? Array.prototype.map.call(items, function (li) { return li.textContent.trim(); }).join('\n') : el.textContent.replace(/\s+/g, '');
+  };
+  document.querySelectorAll('[data-copy]').forEach(function (b) {
+    b.addEventListener('click', function () {
+      var t = textOf(b.getAttribute('data-copy')), label = b.textContent;
+      var done = function () { b.textContent = 'Gekopieerd ✓'; setTimeout(function () { b.textContent = label; }, 1500); };
+      if (navigator.clipboard && window.isSecureContext) { navigator.clipboard.writeText(t).then(done); }
+      else { var ta = document.createElement('textarea'); ta.value = t; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); done(); }
+    });
+  });
+  document.querySelectorAll('[data-save-codes]').forEach(function (b) {
+    b.addEventListener('click', function () {
+      var t = 'Rz//PKI herstelcodes (' + location.hostname + ')\r\nElke code werkt een keer.\r\n\r\n' + textOf(b.getAttribute('data-save-codes')).replace(/\n/g, '\r\n') + '\r\n';
+      var a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([t], { type: 'text/plain' }));
+      a.download = b.getAttribute('data-file') || 'herstelcodes.txt';
+      document.body.appendChild(a); a.click(); a.remove();
+    });
+  });
+  document.querySelectorAll('[data-print]').forEach(function (b) { b.addEventListener('click', function () { window.print(); }); });
+
   // Bevestiging voor ingrijpende acties
   document.querySelectorAll('form[data-confirm]').forEach(function (f) {
     f.addEventListener('submit', function (ev) { if (!confirm(f.getAttribute('data-confirm'))) { ev.preventDefault(); } });
