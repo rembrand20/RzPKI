@@ -43,7 +43,8 @@ sysctl -q --system
 
 say "Firewall: 80, 443 (portal) en 9000 (ACME / step-ca)"
 systemctl enable --now firewalld >/dev/null
-firewall-cmd -q --permanent --add-service=http --add-service=https --add-port=9000/tcp
+firewall-cmd -q --permanent --add-service=http --add-service=https
+firewall-cmd -q --permanent --add-port=9000/tcp
 firewall-cmd -q --reload
 
 CFG="$HOME_SVC/.config/rzpki"
