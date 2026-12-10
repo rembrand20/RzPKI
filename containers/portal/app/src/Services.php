@@ -316,13 +316,36 @@ final class Pki
         self::issuePortalCert();
     }
 
+    /**
+     * SAN's van het portal-certificaat: de FQDN plus de extra namen uit de instellingen.
+     * @return array{dns: string[], ip: string[], email: string[]}
+     */
+    public static function portalSans(?string $extra = null, ?string $fqdn = null): array
+    {
+        $fqdn ??= App::setting('fqdn');
+        $x = Crypto::parseSans($extra ?? App::setting('portal_sans'));
+        if ($x['email']) {
+            throw new HttpError(400, 'Een e-mailadres hoort niet in het portal-certificaat: ' . implode(', ', $x['email']));
+        }
+        foreach ($x['dns'] as $d) {
+            if (str_starts_with($d, '*')) {
+                throw new HttpError(400, "Geen wildcard in het portal-certificaat: $d");
+            }
+        }
+        $sans = ['dns' => array_values(array_unique(array_merge([$fqdn], $x['dns']))), 'ip' => $x['ip'], 'email' => []];
+        if (count($sans['dns']) + count($sans['ip']) > 11) {
+            throw new HttpError(400, 'Maximaal 10 extra namen voor het portal-certificaat.');
+        }
+        return $sans;
+    }
+
     public static function issuePortalCert(): void
     {
         $fqdn = App::setting('fqdn');
         $key = Crypto::genKey('ec256');
-        $sans = ['dns' => [$fqdn], 'ip' => [], 'email' => []];
+        $sans = self::portalSans();
         $csr = Crypto::buildCsr($key, $fqdn, App::setting('org'), $sans);
-        $res = App::stepCa()->sign('web', $csr, $fqdn, [$fqdn]);
+        $res = App::stepCa()->sign('web', $csr, $fqdn, Crypto::flatSans($sans));
         openssl_pkey_export($key, $keyPem);
         $tls = App::$data . '/tls';
         file_put_contents("$tls/portal.key.new", $keyPem);
@@ -336,7 +359,7 @@ final class Pki
         } catch (\Throwable) {
             // herlaadt bij volgende herstart
         }
-        App::audit('portal_cert_issued', $fqdn, App::user()['username'] ?? 'system');
+        App::audit('portal_cert_issued', implode(', ', Crypto::flatSans($sans)), App::user()['username'] ?? 'system');
     }
 
     /** Vernieuw het portal-certificaat automatisch als het binnen 30 dagen verloopt (max. 1 poging per uur). */

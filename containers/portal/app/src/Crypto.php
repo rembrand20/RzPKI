@@ -137,6 +137,56 @@ final class Crypto
         ];
     }
 
+    /**
+     * Welke SAN's vallen buiten de name constraints van dit CA-certificaat? Browsers weigeren zulke certificaten.
+     * @param array{dns: string[], ip: string[], email: string[]} $sans
+     * @return string[] namen die niet mogen
+     */
+    public static function nameConstraintViolations(string $caPem, array $sans): array
+    {
+        $x = openssl_x509_parse($caPem);
+        $nc = $x['extensions']['nameConstraints'] ?? '';
+        if ($nc === '') {
+            return [];
+        }
+        $rules = ['Permitted' => ['DNS' => [], 'IP' => []], 'Excluded' => ['DNS' => [], 'IP' => []]];
+        $sect = null;
+        foreach (preg_split('/\R/', $nc) as $line) {
+            $line = trim($line);
+            if (preg_match('/^(Permitted|Excluded):$/', $line, $m)) {
+                $sect = $m[1];
+            } elseif ($sect && preg_match('/^(DNS|IP):(.+)$/', $line, $m)) {
+                $rules[$sect][$m[1]][] = strtolower($m[2]);
+            }
+        }
+        $dnsMatch = function (string $name, string $c): bool {
+            return str_starts_with($c, '.') ? str_ends_with($name, $c) : ($name === $c || str_ends_with($name, '.' . $c));
+        };
+        $ipMatch = function (string $ip, string $c): bool {
+            [$net, $mask] = array_pad(explode('/', $c, 2), 2, '');
+            $a = @inet_pton($ip);
+            $n = @inet_pton($net);
+            $mk = @inet_pton($mask);
+            if ($a === false || $n === false || $mk === false || strlen($a) !== strlen($n) || strlen($n) !== strlen($mk)) {
+                return false;
+            }
+            return ($a & $mk) === ($n & $mk);
+        };
+        $bad = [];
+        foreach (['DNS' => $sans['dns'], 'IP' => $sans['ip']] as $type => $names) {
+            $match = $type === 'DNS' ? $dnsMatch : $ipMatch;
+            foreach ($names as $name) {
+                $name = strtolower($name);
+                $any = fn(array $list) => (bool)array_filter($list, fn($c) => $match($name, $c));
+                $permitted = $rules['Permitted'][$type];
+                if (($permitted && !$any($permitted)) || $any($rules['Excluded'][$type])) {
+                    $bad[] = $name;
+                }
+            }
+        }
+        return $bad;
+    }
+
     public static function derToPem(string $der): string
     {
         return "-----BEGIN CERTIFICATE-----\n" . chunk_split(base64_encode($der), 64, "\n") . "-----END CERTIFICATE-----\n";

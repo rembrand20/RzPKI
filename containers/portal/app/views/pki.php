@@ -97,7 +97,11 @@ $rootOk = $s['root_installed'] === '1'; $icaOk = $s['ica_installed'] === '1'; ?>
     <?php $ica = Crypto::certInfo($s['ica_pem']); $running = ($c['rzpki-ca'] ?? '') === 'running'; ?>
     <dl class="small"><dt>Status</dt><dd><?= status_pill($c['rzpki-ca'] ?? 'absent') ?></dd>
       <dt>Subject</dt><dd><?= e($ica['subject']) ?></dd><dt>Geldig tot</dt><dd><?= fmt_ts($ica['not_after']) ?></dd>
-      <dt>ACME-directory</dt><dd class="mono">https://<?= e($s['fqdn']) ?>:9000/acme/acme/directory</dd></dl>
+      <dt>ACME-directory</dt><dd class="mono">https://<?= e($s['fqdn']) ?>:9000/acme/acme/directory</dd>
+      <?php $pc = @file_get_contents(App::$data . '/tls/portal.crt'); $pi = $pc ? @openssl_x509_parse($pc) : false; if ($pi): ?>
+      <dt>Portal-certificaat</dt><dd><span class="mono"><?= e(str_replace(['DNS:', 'IP Address:'], '', $pi['extensions']['subjectAltName'] ?? '')) ?></span>
+        · geldig tot <?= fmt_ts((int)$pi['validTo_time_t'], false) ?> · <a href="/settings">namen wijzigen</a></dd>
+      <?php endif; ?></dl>
     <div class="actions">
       <?php foreach ($running ? ['restart' => 'Herstarten', 'stop' => 'Stoppen'] : ['start' => 'Starten'] as $a => $l): ?>
         <form method="post" action="/pki/control/ca/<?= $a ?>"><?= csrf_field() ?><button class="<?= $a === 'stop' ? 'danger' : '' ?>"><?= $l ?></button></form>

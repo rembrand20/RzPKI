@@ -81,6 +81,14 @@ Bijwerken: `cd /opt/rzpki && sudo git pull && sudo ./install.sh --update`. Je da
 - De sleutel kan als PEM (onversleuteld of PKCS#8-versleuteld met het downloadwachtwoord) en/of in de PFX. Zet in één keer alle formaten aan die je nodig hebt: direct na de download wordt de sleutel van de server gewist. Een tweede download kan niet.
 - Certificaten zonder sleutel download je zo vaak je wilt, ook vanaf de certificaatpagina. In **Certificaten** kun je er meerdere aanvinken: één ZIP met een map per certificaat. Privésleutels gaan daar bewust niet mee (elk heeft een eigen wachtwoord en kan maar één keer).
 
+## Portal-certificaat
+
+Het portal krijgt automatisch een TLS-certificaat van de eigen intermediate (vernieuwd 30 dagen voor
+het verloopt). Standaard staat alleen de FQDN erin. Bij **Instellingen → Extra namen portal-certificaat**
+voeg je IP-adressen en extra DNS-namen toe (bijv. `192.168.2.10, rl05`); na opslaan wordt direct een
+nieuw certificaat uitgegeven. Geef de server dan een vast IP. Namen buiten de name constraints van de
+intermediate worden geweigerd. Passkeys werken alleen via de FQDN.
+
 ## Tweestapsverificatie en passkeys
 
 - **Passkey** (Face ID, Touch ID, Windows Hello, YubiKey): inloggen zonder wachtwoord. De passkey is zelf al

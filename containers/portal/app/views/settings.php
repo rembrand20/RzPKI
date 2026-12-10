@@ -2,10 +2,11 @@
 $lockedFor = fn($lock) => ($lock === 'root' || $lock === 'pki') ? $s['root_installed'] === '1' : ($lock === 'ica' ? $s['ica_installed'] === '1' : false);
 $opts = ['root_key' => ['rsa4096' => 'RSA 4096', 'ec384' => 'ECDSA P-384'],
          'ica_key' => ['rsa3072' => 'RSA 3072', 'rsa4096' => 'RSA 4096', 'ec256' => 'ECDSA P-256', 'ec384' => 'ECDSA P-384']];
-$groups = ['Algemeen' => ['fqdn', 'org', 'country'], 'Root CA (offline)' => ['root_cn', 'root_key', 'root_days', 'root_crl_days'],
+$groups = ['Algemeen' => ['fqdn', 'portal_sans', 'org', 'country'], 'Root CA (offline)' => ['root_cn', 'root_key', 'root_days', 'root_crl_days'],
   'Intermediate CA' => ['ica_cn', 'ica_key', 'ica_days', 'name_constraints'],
   'Geldigheid uitgegeven certificaten' => ['acme_days', 'web_days', 'client_days', 'code_days']];
 $hints = ['fqdn' => 'Maak in AdGuard een DNS-rewrite naar deze server. Wordt de publicatie-URL (http://fqdn/ca, /crl).',
+  'portal_sans' => 'Bijv. het vaste IP van deze server en een korte naam: 192.168.2.10, rl05. Komt naast de FQDN in het portal-certificaat; na opslaan wordt direct een nieuw certificaat uitgegeven. Passkeys werken alleen via de FQDN.',
   'name_constraints' => 'bijv. permitted;DNS:.thuis.example.nl,permitted;IP:192.168.2.0/255.255.255.0 — leeg = geen beperking',
   'root_crl_days' => 'De root-CRL moet binnen deze periode vernieuwd worden (root kort aanzetten).'];
 ?>

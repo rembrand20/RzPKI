@@ -393,6 +393,7 @@ route('GET', '/', function () {
 // ====================================================================== instellingen & PKI-beheer
 const SETTING_FIELDS = [
     'fqdn' => ['FQDN van deze server', 'pki', '/^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/'],
+    'portal_sans' => ['Extra namen portal-certificaat (optioneel)', 'none', '/^[A-Za-z0-9.:*@, \-]{0,600}$/'],
     'org' => ['Organisatie', 'root', '/^[A-Za-z0-9 .()_-]{1,64}$/'],
     'country' => ['Landcode', 'root', '/^[A-Z]{2}$/'],
     'root_cn' => ['Naam root CA', 'root', '/^[A-Za-z0-9 .()_-]{1,64}$/'],
@@ -453,6 +454,18 @@ route('POST', '/settings', function () {
         }
     }
     $new['allow_self_approve'] = isset($_POST['allow_self_approve']) ? '1' : '0';
+    if (isset($new['portal_sans'])) {
+        try {
+            $ps = Pki::portalSans($new['portal_sans'], $new['fqdn'] ?? $s['fqdn']);
+            $new['portal_sans'] = implode(', ', array_merge(array_slice($ps['dns'], 1), $ps['ip']));
+            $nc = $s['ica_installed'] === '1' ? $s['ica_pem'] : '';
+            if ($nc !== '' && ($bad = Crypto::nameConstraintViolations($nc, $ps))) {
+                $errors[] = 'Buiten de name constraints van de intermediate (browsers weigeren dit): ' . implode(', ', $bad);
+            }
+        } catch (HttpError $e) {
+            $errors[] = 'Extra namen portal-certificaat: ' . $e->getMessage();
+        }
+    }
     $new['mfa_admins'] = isset($_POST['mfa_admins']) ? '1' : '0';
     $new['mfa_all'] = isset($_POST['mfa_all']) ? '1' : '0';
     if ($errors) {
@@ -469,9 +482,20 @@ route('POST', '/settings', function () {
         $_SESSION['settings_old'] = $old;
         redirect('/settings');
     }
+    $portalChanged = isset($new['portal_sans']) && $new['portal_sans'] !== $s['portal_sans'];
     App::saveSettings($new);
     App::audit('settings_saved', json_encode($new));
     App::flash('Instellingen opgeslagen');
+    if ($portalChanged && $s['ica_installed'] === '1') {
+        try {
+            Pki::issuePortalCert();
+            App::flash('Nieuw portal-certificaat uitgegeven voor: ' . implode(', ', Crypto::flatSans(Pki::portalSans()))
+                . '. Ververs de pagina als je browser nog het oude certificaat toont.');
+        } catch (\Throwable $e) {
+            App::flash('Instellingen staan opgeslagen, maar het portal-certificaat kon niet opnieuw worden uitgegeven: '
+                . $e->getMessage() . ' Probeer het later via PKI → Portal-certificaat vernieuwen (de intermediate CA moet draaien).', 'err');
+        }
+    }
     redirect(($_POST['go'] ?? '') === 'pki' ? '/pki' : '/settings');
 });
 route('GET', '/pki', function () {

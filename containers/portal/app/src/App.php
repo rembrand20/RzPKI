@@ -12,7 +12,7 @@ final class App
     public const DEFAULTS = [
         'fqdn' => 'pki.thuis.example.nl', 'org' => 'RzPKI', 'country' => 'NL',
         'root_cn' => 'RzPKI Root CA', 'root_days' => '7300', 'root_key' => 'rsa4096', 'root_crl_days' => '180',
-        'name_constraints' => '',
+        'name_constraints' => '', 'portal_sans' => '',
         'ica_cn' => 'RzPKI Issuing CA', 'ica_days' => '3650', 'ica_key' => 'rsa3072',
         'acme_days' => '90', 'web_days' => '397', 'client_days' => '397', 'code_days' => '1095',
         'allow_self_approve' => '1',
