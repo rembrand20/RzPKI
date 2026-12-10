@@ -46,7 +46,7 @@ a{color:var(--brand);text-decoration:none}a:hover{text-decoration:underline}
 .theme-seg button{flex:1;padding:5px 6px;border:0;border-radius:7px;background:none;color:var(--mute);font-size:12.5px;font-weight:600;box-shadow:none}
 .theme-seg button.on{background:var(--card);color:var(--ink);box-shadow:0 1px 3px rgba(0,0,0,.15)}
 .nav-toggle{display:none;cursor:pointer;padding:6px;border-radius:8px}.nav-toggle svg{width:24px;height:24px;stroke:var(--ink);stroke-width:2;fill:none}
-.app>main{padding:26px 34px 64px;max-width:1320px;width:100%}
+.app>main{padding:26px 2.5% 64px;width:100%;max-width:none}
 @media (max-width:900px){
   .app{grid-template-columns:minmax(0,1fr)}
   .side{height:auto;position:sticky;padding:10px 14px;border-right:0;border-bottom:1px solid var(--line)}
