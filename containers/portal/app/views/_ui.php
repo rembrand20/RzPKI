@@ -241,9 +241,14 @@ keytool -delete -alias unifi -keystore \$KS -storepass aircontrolenterprise
 keytool -importkeystore -srckeystore unifi.p12 -srcstoretype PKCS12 -srcstorepass aircontrolenterprise \\
   -destkeystore \$KS -deststorepass aircontrolenterprise -destkeypass aircontrolenterprise -alias unifi -noprompt
 systemctl restart unifi   # of: herstart de container</pre>"],
-        'sab' => ['SABnzbd', "<ol><li>Download met <em>PEM samenvoegen</em> uit, dan krijg je losse bestanden. Zet {$crt}, {$key} en <code>intermediate-ca.pem</code> in de map van SABnzbd (bijv. <code>/config</code> in de container).</li>
+        'sab' => ['SABnzbd', "<ol><li>Download met <em>PEM samenvoegen</em> uit, dan krijg je losse bestanden. Zet {$fc} en {$key} in de configmap van SABnzbd,
+              bijv. <code>/config/certs/</code> in de container (Docker), <code>~/.sabnzbd/certs/</code> (Linux) of <code>%LOCALAPPDATA%\\sabnzbd\\certs\\</code> (Windows).
+              De gebruiker waaronder SABnzbd draait (in Docker: PUID) moet ze kunnen lezen.</li>
             <li><em>Config → General → Security</em>: <em>Enable HTTPS</em> aan, kies een aparte <em>HTTPS Port</em> (bijv. 9090) zodat http op 8080 blijft werken.</li>
-            <li><em>HTTPS Certificate</em> = {$crt}, <em>HTTPS Key</em> = {$key}, <em>HTTPS Chain Certificates</em> = <code>intermediate-ca.pem</code>. Opslaan en herstarten.</li></ol>"],
+            <li><em>HTTPS Certificate</em> = het <b>volledige pad</b> naar {$fc}, <em>HTTPS Key</em> = het volledige pad naar {$key}, <em>HTTPS Chain Certificates</em> leeg laten (de keten zit al in de fullchain).</li>
+            <li>Opslaan en SABnzbd (de container) <b>herstarten</b>.</li></ol>
+            <p class=\"small\">Let op: een bestandsnaam zonder pad zoekt SABnzbd in zijn <code>admin</code>-map. Vindt hij het certificaat of de sleutel niet, dan maakt hij
+            zonder melding een eigen zelfondertekend certificaat (<em>O=SABnzbd</em>) en schrijft dat op die plek weg. Zie je dat in je browser, controleer dan de paden en kopieer je bestanden opnieuw.</p>"],
         'ha' => ['Home Assistant', "<ol><li>Zet {$fc} en {$key} in <code>/ssl/</code> (bijv. met de Samba- of File editor-add-on).</li>
             <li>In <code>configuration.yaml</code>:</li></ol><pre>http:
   ssl_certificate: /ssl/{$n}.fullchain.pem
