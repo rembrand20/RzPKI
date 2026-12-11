@@ -446,7 +446,7 @@ func describe(c *x509.Certificate) scanCert {
 		Serial: strings.ToLower(c.SerialNumber.Text(16)), NotBefore: c.NotBefore.Unix(), NotAfter: c.NotAfter.Unix(),
 		SHA256: hex.EncodeToString(sum[:]), Names: names, IsCA: c.IsCA,
 		SelfSigned: c.Subject.String() == c.Issuer.String() && c.CheckSignatureFrom(c) == nil,
-		Key: key, SigAlg: c.SignatureAlgorithm.String(),
+		Key:        key, SigAlg: c.SignatureAlgorithm.String(),
 	}
 }
 

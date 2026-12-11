@@ -27,6 +27,7 @@ var (
 	opsStateDir = env("RZPKI_OPS_STATE", "/var/lib/rzpki-ops")
 
 	tagRe      = regexp.MustCompile(`^v\d{1,3}\.\d{1,3}\.\d{1,3}$`)
+	commitRe   = regexp.MustCompile(`^[0-9a-f]{40}$`) // updatekanaal main: een commit op origin/main
 	timeRe     = regexp.MustCompile(`^([01]\d|2[0-3]):[0-5]\d$`)
 	hostRe     = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$`)
 	absPathRe  = regexp.MustCompile(`^/[A-Za-z0-9._/ -]{1,200}$`)
@@ -56,7 +57,7 @@ func opsRequest(q opsReq) (any, error) {
 	switch q.Op {
 	case "check", "list-remote", "test-target":
 	case "update":
-		if !tagRe.MatchString(q.Tag) {
+		if !tagRe.MatchString(q.Tag) && !commitRe.MatchString(q.Tag) {
 			return nil, fail("ongeldige versie")
 		}
 	case "backup":
@@ -180,8 +181,9 @@ func tailFile(p string, lines int) string {
 type opsConfig struct {
 	TZ     string `json:"tz"`
 	Update struct {
-		Auto bool   `json:"auto"`
-		Time string `json:"time"`
+		Auto    bool   `json:"auto"`
+		Time    string `json:"time"`
+		Channel string `json:"channel"` // releases | main
 	} `json:"update"`
 	Backup struct {
 		Auto      bool   `json:"auto"`
@@ -216,6 +218,12 @@ func opsConfigure(c opsConfig) (any, error) {
 	}
 	if !timeRe.MatchString(c.Update.Time) || !timeRe.MatchString(c.Backup.Time) {
 		return nil, fail("tijd moet UU:MM zijn")
+	}
+	if c.Update.Channel == "" {
+		c.Update.Channel = "releases"
+	}
+	if c.Update.Channel != "releases" && c.Update.Channel != "main" {
+		return nil, fail("ongeldig updatekanaal")
 	}
 	if c.Backup.Freq != "daily" && c.Backup.Freq != "weekly" {
 		return nil, fail("ongeldige frequentie")

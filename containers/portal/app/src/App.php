@@ -23,7 +23,7 @@ final class App
         'notify_expiry' => '1', 'notify_network' => '1', 'notify_weekly' => '1',
         // Home Assistant
         'ha_enabled' => '0', 'ha_url' => '', 'ha_token' => '', 'ha_verify' => '1', 'ha_last_ok' => '0', 'ha_last_error' => '', 'ha_last_error_at' => '0',
-        'update_auto' => '0', 'update_time' => '03:30', 'update_mailed' => '', 'ops_mailed' => '',
+        'update_auto' => '0', 'update_time' => '03:30', 'update_channel' => 'releases', 'update_mailed' => '', 'ops_mailed' => '',
         'backup_auto' => '0', 'backup_time' => '02:15', 'backup_type' => 'full', 'backup_freq' => 'daily', 'backup_weekday' => '7',
         'backup_keep' => '7', 'backup_keep_local' => '3', 'backup_target' => '{}', 'backup_fp' => '',
         // netwerkscan

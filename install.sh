@@ -186,7 +186,8 @@ sed "s#@REQ@#$HOME_SVC/.local/share/rzpki/ops/request.json#" "$REPO/deploy/rzpki
 systemctl daemon-reload
 systemctl enable -q --now rzpki-ops.path rzpki-ops-tick.timer
 git config --system --get-all safe.directory 2>/dev/null | grep -qx "$REPO" || git config --system --add safe.directory "$REPO"
-[[ $UPDATE -eq 1 ]] || /usr/local/sbin/rzpki-ops check >/dev/null 2>&1 || true
+# versie-info voor het portal (Updates) bijwerken; tijdens een update vanuit het portal doet rzpki-ops dat zelf
+/usr/local/sbin/rzpki-ops check >/dev/null 2>&1 || true
 
 if [[ -n $RESTORE ]]; then
   say "Backup terugzetten: $(basename "$RESTORE")"
@@ -206,6 +207,21 @@ if [[ -n $RESTORE ]]; then
 fi
 
 IP=$(hostname -I | awk '{print $1}')
+VER=$(git -C "$REPO" describe --tags --always 2>/dev/null || echo '?')
+if [[ $UPDATE -eq 1 ]]; then
+cat <<EOF
+
+=============================================================================
+ Rz//PKI is bijgewerkt naar $VER.
+
+   Portal:   https://$IP/
+
+ Je gegevens, certificaten en instellingen zijn behouden.
+ Volgende keer kun je ook bijwerken via het portal: Beheer → Updates.
+=============================================================================
+EOF
+  exit 0
+fi
 cat <<EOF
 
 =============================================================================

@@ -326,7 +326,7 @@ final class Monitor
             'network' => $net,
             'backup' => ['last_ok' => $lastOk ?: null, 'age_days' => $lastOk ? (int)floor((time() - $lastOk) / 86400) : null, 'last_state' => $lastState],
             'update' => ['available' => !empty($ops['version']['available']), 'current' => (string)($ops['version']['current'] ?? ''),
-                'latest' => (string)($ops['version']['latest'] ?? '')],
+                'latest' => Ops::label($ops['version'] ?? [])],
         ];
         // meldingen: [ernst, titel, uitleg, link, knoptekst]
         $al = [];

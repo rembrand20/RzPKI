@@ -232,3 +232,5 @@ details.deploy select{max-width:340px;margin:8px 0}
 @media (max-width:640px){.alert{flex-wrap:wrap}.alert .btn{margin-left:34px}}
 .flash.alert{margin:0 0 12px;white-space:normal}.flash.alert .a-msg{color:var(--ink);font-size:14.5px;white-space:pre-line}
 .login-col .flash.alert{margin:0 0 6px}
+.choice{display:grid;gap:8px;margin:4px 0 14px}.choice label.check{display:block;padding:10px 12px;border:1px solid var(--line);border-radius:10px;margin:0}
+.choice label.check .hint{display:block;margin:4px 0 0 24px}

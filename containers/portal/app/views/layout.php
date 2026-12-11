@@ -19,7 +19,7 @@ $ic = [
     'logout' => '<path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3"/><path d="m10 16-4-4 4-4M6 12h10"/>',
 ];
 $nav = function (string $href, string $icon, string $label, bool $on, string $extra = '') use ($ic) {
-    echo '<a class="' . ($on ? 'on' : '') . '" href="' . $href . '"' . ($on ? ' aria-current="page"' : '') . '><svg viewBox="0 0 24 24" aria-hidden="true">'
+    echo '<a class="' . ($on ? 'on' : '') . '" href="' . $href . '"' . ($on ? ' aria-current="page"' : '') . '><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">'
         . $ic[$icon] . '</svg><span>' . $label . '</span>' . $extra . '</a>';
 }; ?>
 <!doctype html>
@@ -29,7 +29,7 @@ $nav = function (string $href, string $icon, string $label, bool $on, string $ex
 <title><?= e(($title ?? '') !== '' ? $title . ' · ' . Brand::NAME : Brand::NAME) ?></title>
 <script src="/assets/theme.js"></script>
 <?= Brand::head() ?>
-<link rel="stylesheet" href="/assets/style.css">
+<link rel="stylesheet" href="/assets/style.css?v=<?= @filemtime(__DIR__ . '/../public/assets/style.css') ?>">
 </head>
 <?php if (!$user): ?>
 <body class="auth">
@@ -50,7 +50,7 @@ $nav = function (string $href, string $icon, string $label, bool $on, string $ex
 <aside class="side">
   <div class="side-top">
     <a class="brand" href="/"><?= Brand::logo() ?></a>
-    <label class="nav-toggle" for="nav-t" aria-label="Menu"><svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></svg></label>
+    <label class="nav-toggle" for="nav-t" aria-label="Menu"><svg viewBox="0 0 24 24" width="22" height="22"><path d="M4 7h16M4 12h16M4 17h16"/></svg></label>
   </div>
   <input type="checkbox" id="nav-t" class="nav-t" hidden>
   <div class="side-body">
@@ -91,6 +91,6 @@ $nav = function (string $href, string $icon, string $label, bool $on, string $ex
 </main>
 </div>
 <?php endif; ?>
-<script src="/assets/app.js"></script>
+<script src="/assets/app.js?v=<?= @filemtime(__DIR__ . '/../public/assets/app.js') ?>"></script>
 </body>
 </html>

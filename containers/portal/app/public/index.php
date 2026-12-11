@@ -1799,7 +1799,7 @@ function maintenance_page(?array $m): never
     $next = $kind === 'restore' ? '/backup' : '/updates';
     $title = $m['title'] ?? ($kind === 'restore' ? 'Backup terugzetten' : 'Onderhoud');
     echo '<!doctype html><html lang="nl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-        . '<title>' . e($title) . ' · ' . Brand::NAME . '</title><script src="/assets/theme.js"></script><link rel="stylesheet" href="/assets/style.css"></head>'
+        . '<title>' . e($title) . ' · ' . Brand::NAME . '</title><script src="/assets/theme.js"></script><link rel="stylesheet" href="/assets/style.css?v=' . @filemtime(__DIR__ . '/assets/style.css') . '"></head>'
         . '<body class="auth"><div class="login-wrap"><div class="login-col"><div class="brand-big">' . Brand::logo(true) . '</div>'
         . '<div class="card" id="maint" data-job="' . e($job) . '" data-next="' . $next . '"><h2 id="m-title">' . e($title) . '</h2>'
         . '<div class="progress"><div class="bar" id="m-bar" style="width:5%"></div></div>'
@@ -1867,11 +1867,25 @@ route('POST', '/updates/settings', function () {
     if (!preg_match('/^([01]\d|2[0-3]):[0-5]\d$/', $t)) {
         throw new HttpError(400, 'Tijd moet UU:MM zijn, bijv. 03:30.');
     }
-    App::saveSettings(['update_auto' => isset($_POST['update_auto']) ? '1' : '0', 'update_time' => $t]);
-    App::audit('update_settings', (isset($_POST['update_auto']) ? 'automatisch om ' : 'handmatig; tijd ') . $t);
+    $ch = post('update_channel', Ops::channel());
+    if (!isset(Ops::CHANNELS[$ch])) {
+        throw new HttpError(400, 'Onbekend updatekanaal.');
+    }
+    $changed = $ch !== Ops::channel();
+    App::saveSettings(['update_auto' => isset($_POST['update_auto']) ? '1' : '0', 'update_time' => $t, 'update_channel' => $ch]);
+    App::audit('update_settings', 'kanaal ' . $ch . '; ' . (isset($_POST['update_auto']) ? 'automatisch om ' : 'handmatig; tijd ') . $t);
     try {
         Ops::syncConfig();
-        App::flash('Opgeslagen.');
+        if ($changed) {
+            try {
+                Ops::request('check');
+                App::flash('Opgeslagen. Er wordt gezocht naar de nieuwste versie in het kanaal ' . Ops::CHANNELS[$ch] . '.');
+            } catch (\Throwable $e) {
+                App::flash('Opgeslagen. Klik op Nu controleren om de versies van het nieuwe kanaal op te halen.');
+            }
+        } else {
+            App::flash('Opgeslagen.');
+        }
     } catch (\Throwable $e) {
         App::flash('Opgeslagen in het portal, maar niet doorgegeven aan de server: ' . $e->getMessage(), 'warn');
     }

@@ -290,7 +290,7 @@ function flash_box(string $kind, string $msg): void
     $icons = ['ok' => '<circle cx="12" cy="12" r="9"/><path d="m8 12.5 2.8 2.8L16.5 9.5"/>',
         'warn' => '<path d="M10.3 3.9 2.4 17.6A2 2 0 0 0 4.1 20.6h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4.5M12 17v.01"/>',
         'err' => '<circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5M12 16.5v.01"/>', 'info' => '<circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.5v.01"/>'];
-    echo '<div class="flash alert a-' . $sev . '" role="' . ($sev === 'err' ? 'alert' : 'status') . '"><svg viewBox="0 0 24 24" aria-hidden="true">' . $icons[$sev]
+    echo '<div class="flash alert a-' . $sev . '" role="' . ($sev === 'err' ? 'alert' : 'status') . '"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">' . $icons[$sev]
         . '</svg><div class="a-body"><span class="a-msg">' . e($msg) . '</span></div></div>';
 }
 
@@ -309,7 +309,7 @@ function alert_list(array $alerts): void
     echo '<div class="alerts" role="status">';
     foreach ($alerts as $a) {
         $sev = isset($icons[$a['sev']]) ? $a['sev'] : 'info';
-        echo '<div class="alert a-' . $sev . '"><svg viewBox="0 0 24 24" aria-hidden="true">' . $icons[$sev] . '</svg>'
+        echo '<div class="alert a-' . $sev . '"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">' . $icons[$sev] . '</svg>'
             . '<div class="a-body"><strong>' . e($a['title']) . '</strong>' . (($a['text'] ?? '') !== '' ? '<span>' . e($a['text']) . '</span>' : '') . '</div>'
             . (($a['href'] ?? '') !== '' ? '<a class="btn sm" href="' . e($a['href']) . '">' . e($a['action'] ?: 'Bekijken') . ' →</a>' : '')
             . '</div>';

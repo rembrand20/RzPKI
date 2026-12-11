@@ -267,19 +267,24 @@ Met **Nu versturen (test)** zie je meteen of het werkt. Bij https wordt het cert
 
 ## Updates
 
-**Beheer → Updates** laat de geïnstalleerde versie zien en de nieuwste **release**. Releases zijn git-tags `vX.Y.Z` in de repository; losse commits op `main` worden niet aangeboden. Elke 6 uur wordt gecontroleerd, of direct met **Nu controleren**. Je ziet de releasenotes en de lijst met wijzigingen.
+**Beheer → Updates** laat de geïnstalleerde versie zien en de nieuwste versie in het gekozen **updatekanaal**:
+
+- **Releases (aanbevolen):** alleen gepubliceerde versies, git-tags `vX.Y.Z` in de repository. Je ziet ook de releasenotes.
+- **Main (nieuwste versie):** elke nieuwe commit op de branch `main` wordt aangeboden, als `main @ abc1234`. Handig als je nieuwe functies meteen wilt, zonder op een release te wachten. De server blijft daarbij op de branch `main` staan, dus `git pull` op de opdrachtregel blijft ook werken.
+
+Elke 6 uur wordt gecontroleerd, of direct met **Nu controleren**; na het wisselen van kanaal gebeurt dat meteen. Je ziet de lijst met wijzigingen.
 
 **Nu bijwerken** (met je wachtwoord en, als je die gebruikt, je 2FA-code) doet het volgende:
 
 1. Het portal toont een onderhoudspagina.
 2. Er wordt een vangnet gemaakt: een versleutelde backup van databases en config.
-3. De nieuwe versie wordt opgehaald (`git checkout <tag>`) en `install.sh --update` bouwt en herstart alles.
+3. De nieuwe versie wordt opgehaald (`git checkout <tag>`, of bij kanaal main de commit op `main`) en `install.sh --update` bouwt en herstart alles.
 4. Daarna wordt gecontroleerd of portal en CA werken.
 5. Lukt dat niet, dan gaat alles automatisch **terug naar de vorige versie, inclusief de database**. Certificaten die in de tussentijd zijn uitgegeven of ingetrokken, blijven in de CA behouden.
 
 Uitgegeven certificaten blijven al die tijd geldig; alleen ACME en de CRL zijn tijdens het herstarten even weg. Het log van elke update staat bij **Geschiedenis**.
 
-**Automatisch bijwerken** zet je aan op dezelfde pagina, met een tijdstip naar keuze (bijvoorbeeld 's nachts). Een release die eerder mislukte, probeert de planning niet elke nacht opnieuw; met de knop kan het wel.
+**Automatisch bijwerken** zet je aan op dezelfde pagina, met een tijdstip naar keuze (bijvoorbeeld 's nachts). Een versie die eerder mislukte, probeert de planning niet elke nacht opnieuw; met de knop kan het wel.
 
 Achter de schermen: het portal en de agent hebben geen rootrechten. Een opdracht komt als bestand in `~rzpki/.local/share/rzpki/ops/` en wordt uitgevoerd door de root-helper `/usr/local/sbin/rzpki-ops` (systemd `rzpki-ops.path`, plus `rzpki-ops-tick.timer` voor planning). Die accepteert alleen vaste opdrachten met gecontroleerde argumenten. Status en logs staan in `/var/lib/rzpki-ops`.
 
@@ -366,7 +371,7 @@ De agent heeft een ontwikkel-build zonder Podman en systemd: `go build -tags dev
 - toegang tot templates aanvragen, goedkeuren (ook tijdelijk), afwijzen en intrekken, met mails via een test-SMTP-server
 - root vervangen bij een vergeten passphrase: bestaande certificaten geldig onder de nieuwe én de oude root, oude CRL blijft staan, overgang afronden, en verder gaan na een onderbreking
 - backups: herstelcode, versleuteling, planning, bewaartermijn, doellocatie (map), ophalen, uploaden; databases terugzetten met behoud van intrekkingen; volledig herstel via de CLI
-- updates via een test-repository: gelukte update, en een kapotte release die automatisch wordt teruggedraaid (inclusief database)
+- updates via een test-repository: gelukte update, en een kapotte release die automatisch wordt teruggedraaid (inclusief database); ook via het kanaal main (terugzetten blijft op de branch `main`)
 - testmail met diagnose: gelukt, verkeerde poort bij TLS en STARTTLS, fout wachtwoord, certificaat niet vertrouwd, dichte poort, onbekende naam
 - netwerkscan tegen testservers: volledige keten, keten zonder intermediate, zelfondertekend, naam die niet klopt, onbekende naam, negeren
 - verloopmails, netwerkmail en weekoverzicht (geen dubbele mails bij een tweede run); Home Assistant tegen een test-API (goed en fout token, dichte poort); `/api/v1/status`

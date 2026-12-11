@@ -8,8 +8,9 @@
 #
 #  Gebruik (als root):
 #    rzpki-ops status                 versie, laatste opdracht
-#    rzpki-ops check                  zoeken naar een nieuwe versie (git-tags vX.Y.Z)
-#    rzpki-ops update [vX.Y.Z]        bijwerken (standaard: nieuwste); bij een fout terug naar de oude versie
+#    rzpki-ops check                  zoeken naar een nieuwe versie (kanaal releases: git-tags vX.Y.Z;
+#                                     kanaal main: de nieuwste commit op main)
+#    rzpki-ops update [versie]        bijwerken (standaard: nieuwste); bij een fout terug naar de oude versie
 #    rzpki-ops backup [full|db]       backup maken en naar de doellocatie kopiëren
 #    rzpki-ops list-remote            backups op de doellocatie tonen
 #    rzpki-ops fetch <bestand>        backup van de doellocatie naar de server halen
@@ -90,23 +91,41 @@ load_cfg() {
 cfg() { jq -r "$1 // empty" <<<"$OPSCFG"; }
 
 # ------------------------------------------------------------------ versies
+channel() { load_cfg; [[ $(cfg .update.channel) == main ]] && echo main || echo releases; }
+
 check() {
-  log "Zoeken naar updates in $REPO"
+  local ch; ch=$(channel)
+  log "Zoeken naar updates in $REPO (kanaal: $ch)"
   git -C "$REPO" fetch --quiet --tags --prune --prune-tags origin >>"$LOG" 2>&1 || { log "git fetch mislukt"; return 1; }
-  local cur cur_tag latest avail=false changes='[]' notes=""
+  if [[ $ch == main ]]; then
+    git -C "$REPO" fetch --quiet origin '+refs/heads/main:refs/remotes/origin/main' >>"$LOG" 2>&1 || { log "git fetch main mislukt"; return 1; }
+  fi
+  local cur cur_tag cur_date latest="" label="" avail=false changes='[]' notes=""
   cur=$(git -C "$REPO" describe --tags --always 2>/dev/null)
   cur_tag=$(git -C "$REPO" describe --tags --exact-match 2>/dev/null || true)
-  latest=$(git -C "$REPO" tag -l 'v*' --sort=-v:refname | grep -E "$TAG_RE" | head -1 || true)
-  if [[ -n $latest ]] && ! git -C "$REPO" merge-base --is-ancestor "$latest" HEAD 2>/dev/null; then
-    avail=true
-    changes=$(git -C "$REPO" log --no-merges --format='%h%x09%s' "HEAD..$latest" | head -60 | jq -R -s -c 'split("\n") | map(select(length>0) | split("\t") | {hash:.[0], subject:.[1]})')
-    notes=$(git -C "$REPO" tag -l --format='%(contents)' "$latest" | head -c 4000)
+  cur_date=$(git -C "$REPO" log -1 --format=%ct HEAD 2>/dev/null || echo 0)
+  if [[ $ch == main ]]; then
+    latest=$(git -C "$REPO" rev-parse -q --verify 'refs/remotes/origin/main^{commit}' 2>/dev/null || true)
+    [[ -n $latest ]] && label="main @ ${latest:0:7}"
+  else
+    latest=$(git -C "$REPO" tag -l 'v*' --sort=-v:refname | grep -E "$TAG_RE" | head -1 || true)
+    label=$latest
   fi
-  jq -n --arg cur "$cur" --arg tag "$cur_tag" --arg latest "$latest" --argjson avail "$avail" --argjson changes "$changes" \
-     --arg notes "$notes" --argjson at "$(date +%s)" \
-     '{current:$cur, current_tag:$tag, latest:$latest, available:$avail, changes:$changes, notes:$notes, checked:$at}' > "$STATE/version.json"
+  local ldate=0
+  if [[ -n $latest ]]; then
+    ldate=$(git -C "$REPO" log -1 --format=%ct "$latest" 2>/dev/null || echo 0)
+    if ! git -C "$REPO" merge-base --is-ancestor "$latest" HEAD 2>/dev/null; then
+      avail=true
+      changes=$(git -C "$REPO" log --no-merges --format='%h%x09%s' "HEAD..$latest" | head -60 | jq -R -s -c 'split("\n") | map(select(length>0) | split("\t") | {hash:.[0], subject:.[1]})')
+      [[ $ch == releases ]] && notes=$(git -C "$REPO" tag -l --format='%(contents)' "$latest" | head -c 4000)
+    fi
+  fi
+  jq -n --arg cur "$cur" --arg tag "$cur_tag" --arg latest "$latest" --arg label "$label" --arg ch "$ch" --argjson avail "$avail" \
+     --argjson changes "$changes" --arg notes "$notes" --argjson at "$(date +%s)" --argjson cd "${cur_date:-0}" --argjson ld "${ldate:-0}" \
+     '{channel:$ch, current:$cur, current_tag:$tag, current_date:$cd, latest:$latest, latest_label:$label, latest_date:$ld,
+       available:$avail, changes:$changes, notes:$notes, checked:$at}' > "$STATE/version.json"
   chmod 644 "$STATE/version.json"
-  log "Huidig: $cur · nieuwste release: ${latest:-geen} · update: $avail"
+  log "Huidig: $cur · nieuwste ($ch): ${label:-geen} · update: $avail"
 }
 
 health() { # seconden
@@ -122,18 +141,30 @@ health() { # seconden
   return 1
 }
 
-update() { # tag
-  local tag=$1 prev prevdesc code snap="$STATE/snapshot/voor-update.rzbak"
-  [[ $tag =~ $TAG_RE ]] || { finish failed "Ongeldige versie: $tag"; return 1; }
+update() { # vX.Y.Z (release) of een volledige commit-hash op main (kanaal main)
+  local tag=$1 kind prev prevdesc prevbranch name code snap="$STATE/snapshot/voor-update.rzbak"
+  if [[ $tag =~ $TAG_RE ]]; then kind=tag; name=$tag
+  elif [[ $tag =~ ^[0-9a-f]{40}$ ]]; then kind=main; name="main @ ${tag:0:7}"
+  else finish failed "Ongeldige versie: $tag"; return 1; fi
   git -C "$REPO" fetch --quiet --tags origin >>"$LOG" 2>&1
-  git -C "$REPO" rev-parse -q --verify "refs/tags/$tag^{commit}" >/dev/null || { finish failed "Versie $tag bestaat niet"; return 1; }
-  if git -C "$REPO" merge-base --is-ancestor "$tag" HEAD; then finish failed "$tag is niet nieuwer dan de huidige versie"; return 1; fi
+  if [[ $kind == tag ]]; then
+    git -C "$REPO" rev-parse -q --verify "refs/tags/$tag^{commit}" >/dev/null || { finish failed "Versie $tag bestaat niet"; return 1; }
+  else
+    git -C "$REPO" fetch --quiet origin '+refs/heads/main:refs/remotes/origin/main' >>"$LOG" 2>&1
+    git -C "$REPO" cat-file -e "$tag^{commit}" 2>/dev/null && git -C "$REPO" merge-base --is-ancestor "$tag" refs/remotes/origin/main \
+      || { finish failed "Commit ${tag:0:7} staat niet op main"; return 1; }
+    if git -C "$REPO" rev-parse -q --verify refs/heads/main >/dev/null && ! git -C "$REPO" merge-base --is-ancestor refs/heads/main "$tag"; then
+      finish failed "De lokale branch main in $REPO heeft eigen commits; update afgebroken (git log origin/main..main)"; return 1
+    fi
+  fi
+  if git -C "$REPO" merge-base --is-ancestor "$tag" HEAD; then finish failed "$name is niet nieuwer dan de huidige versie"; return 1; fi
   if [[ -n $(git -C "$REPO" status --porcelain --untracked-files=no) ]]; then
     finish failed "Er zijn lokale wijzigingen in $REPO; update afgebroken (git status)"; return 1
   fi
   prev=$(git -C "$REPO" rev-parse HEAD); prevdesc=$(git -C "$REPO" describe --tags --always)
-  log "Bijwerken van $prevdesc naar $tag"
-  maintenance on "Bijwerken naar $tag"
+  prevbranch=$(git -C "$REPO" symbolic-ref -q --short HEAD || true)
+  log "Bijwerken van $prevdesc naar $name"
+  maintenance on "Bijwerken naar $name"
 
   step "Vangnet maken (database en config)"
   code=$(openssl rand -hex 32)
@@ -145,10 +176,13 @@ update() { # tag
     as_user "$AGENT" backup create --type full --label voor-update >>"$LOG" 2>&1 || log "Let op: extra backup met je herstelsleutel mislukt"
   fi
 
-  step "Nieuwe versie ophalen ($tag)"
-  if ! git -C "$REPO" -c advice.detachedHead=false checkout --quiet --detach "$tag" >>"$LOG" 2>&1; then
-    maintenance off; finish failed "git checkout $tag mislukt; er is niets veranderd"; return 1
+  step "Nieuwe versie ophalen ($name)"
+  local co=(checkout --quiet --detach "$tag")
+  [[ $kind == main ]] && co=(checkout --quiet -B main "$tag")  # op branch main blijven: git pull blijft werken
+  if ! git -C "$REPO" -c advice.detachedHead=false "${co[@]}" >>"$LOG" 2>&1; then
+    maintenance off; finish failed "git checkout $name mislukt; er is niets veranderd"; return 1
   fi
+  [[ $kind == main ]] && git -C "$REPO" branch --quiet --set-upstream-to=origin/main main >>"$LOG" 2>&1
   step "Installeren (images bouwen, diensten herstarten)"
   local ok=1
   (cd "$REPO" && bash ./install.sh --update) >>"$LOG" 2>&1 || { ok=0; log "install.sh gaf een fout"; }
@@ -158,20 +192,24 @@ update() { # tag
   fi
   if (( ok )); then
     maintenance off; check || true
-    finish ok "Bijgewerkt van $prevdesc naar $tag"; return 0
+    finish ok "Bijgewerkt van $prevdesc naar $name"; return 0
   fi
 
   step "Terugzetten naar $prevdesc"
-  git -C "$REPO" -c advice.detachedHead=false checkout --quiet --detach "$prev" >>"$LOG" 2>&1
+  if [[ -n $prevbranch ]]; then
+    git -C "$REPO" checkout --quiet -B "$prevbranch" "$prev" >>"$LOG" 2>&1
+  else
+    git -C "$REPO" -c advice.detachedHead=false checkout --quiet --detach "$prev" >>"$LOG" 2>&1
+  fi
   (cd "$REPO" && bash ./install.sh --update) >>"$LOG" 2>&1 || log "install.sh (terugzetten) gaf een fout"
   step "Database van vóór de update terugzetten"
   as_user env RZPKI_BACKUP_CODE="$code" "$AGENT" backup restore --type db --keep=true --safety=false --in - < "$snap" >>"$LOG" 2>&1 \
     || log "Database terugzetten mislukt; vangnet staat in $snap (code: $STATE/snapshot/voor-update.code)"
   maintenance off
   if health 180; then
-    check || true; finish rolled_back "Update naar $tag mislukt; teruggezet naar $prevdesc. Zie het log."
+    check || true; finish rolled_back "Update naar $name mislukt; teruggezet naar $prevdesc. Zie het log."
   else
-    finish failed "Update naar $tag mislukt en het terugzetten werkt nog niet goed. Zie het log en de README (herstel)."
+    finish failed "Update naar $name mislukt en het terugzetten werkt nog niet goed. Zie het log en de README (herstel)."
   fi
   return 1
 }
@@ -401,7 +439,7 @@ case $cmd in
   tick)        tick ;;
   check)       begin check; check ;;
   update)      begin update; BY=root; check >/dev/null 2>&1; t=${1:-$(jq -r '.latest // ""' "$STATE/version.json")}
-               [[ -n $t ]] || { echo "Geen release gevonden" >&2; exit 1; }; update "$t" ;;
+               [[ -n $t ]] || { echo "Geen nieuwere versie gevonden" >&2; exit 1; }; update "$t" ;;
   backup)      begin backup; BY=root; backup "${1:-full}" handmatig ;;
   list-remote) begin list-remote; BY=root; list_remote; jq -r '.items[]?' "$STATE/remote.json" ;;
   fetch)       begin fetch; BY=root; fetch "${1:-}" ;;

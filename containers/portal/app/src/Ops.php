@@ -40,6 +40,19 @@ final class Ops
         return (string)$r['id'];
     }
 
+    public const CHANNELS = ['releases' => 'Releases (aanbevolen)', 'main' => 'Main (nieuwste versie)'];
+
+    public static function channel(): string
+    {
+        return App::setting('update_channel') === 'main' ? 'main' : 'releases';
+    }
+
+    /** Leesbare naam van een versie uit version.json: v1.2.0, of "main @ abc1234" */
+    public static function label(array $v): string
+    {
+        return (string)(($v['latest_label'] ?? '') ?: ($v['latest'] ?? ''));
+    }
+
     public static function target(): array
     {
         $t = json_decode(App::setting('backup_target'), true);
@@ -56,7 +69,7 @@ final class Ops
         $t['port'] = (int)$t['port'];
         App::agent()->call('ops/config', [
             'tz' => getenv('TZ') ?: 'Europe/Amsterdam',
-            'update' => ['auto' => $s['update_auto'] === '1', 'time' => $s['update_time']],
+            'update' => ['auto' => $s['update_auto'] === '1', 'time' => $s['update_time'], 'channel' => self::channel()],
             'backup' => ['auto' => $s['backup_auto'] === '1', 'time' => $s['backup_time'], 'freq' => $s['backup_freq'],
                 'weekday' => (int)$s['backup_weekday'], 'type' => $s['backup_type'], 'keep' => (int)$s['backup_keep'],
                 'keep_local' => (int)($s['backup_keep_local'] ?? 3)],
@@ -106,8 +119,9 @@ final class Ops
             App::saveSettings(['update_mailed' => (string)$v['latest']]);
             $auto = App::setting('update_auto') === '1';
             $lines = array_map(fn($c) => '- ' . $c['subject'], array_slice($v['changes'] ?? [], 0, 25));
-            Mailer::notify('notify_system', $admins, 'Nieuwe versie beschikbaar: ' . $v['latest'],
-                'Er is een nieuwe versie van ' . Brand::NAME . " beschikbaar: {$v['latest']} (nu: {$v['current']}).\n\n"
+            $lbl = self::label($v);
+            Mailer::notify('notify_system', $admins, 'Nieuwe versie beschikbaar: ' . $lbl,
+                'Er is een nieuwe versie van ' . Brand::NAME . " beschikbaar: $lbl (nu: {$v['current']}).\n\n"
                 . ($lines ? "Wijzigingen:\n" . implode("\n", $lines) . "\n\n" : '')
                 . ($auto ? 'De update wordt automatisch geïnstalleerd om ' . App::setting('update_time') . '.' : 'Bijwerken: ' . Mailer::link('/updates')));
         }
