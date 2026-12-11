@@ -247,8 +247,8 @@ systemctl restart unifi   # of: herstart de container</pre>"],
             <li><em>Config → General → Security</em>: <em>Enable HTTPS</em> aan, kies een aparte <em>HTTPS Port</em> (bijv. 9090) zodat http op 8080 blijft werken.</li>
             <li><em>HTTPS Certificate</em> = het <b>volledige pad</b> naar {$fc}, <em>HTTPS Key</em> = het volledige pad naar {$key}, <em>HTTPS Chain Certificates</em> leeg laten (de keten zit al in de fullchain).</li>
             <li>Opslaan en SABnzbd (de container) <b>herstarten</b>.</li></ol>
-            <p class=\"small\">Let op: een bestandsnaam zonder pad zoekt SABnzbd in zijn <code>admin</code>-map. Vindt hij het certificaat of de sleutel niet, dan maakt hij
-            zonder melding een eigen zelfondertekend certificaat (<em>O=SABnzbd</em>) en schrijft dat op die plek weg. Zie je dat in je browser, controleer dan de paden en kopieer je bestanden opnieuw.</p>"],
+            <p class=\"small\">Let op: een bestandsnaam zonder pad zoekt SABnzbd in de map die op die pagina als <em>Default Base Folder</em> staat. Vindt hij het certificaat of de sleutel niet, dan maakt hij
+            zonder melding een eigen zelfondertekend certificaat (<em>O=SABnzbd</em>) en schrijft dat op die plek weg; daarna blijft hij dat gebruiken. Zie je dat in je browser, kopieer dan je eigen bestanden opnieuw over die bestanden heen en herstart.</p>"],
         'ha' => ['Home Assistant', "<ol><li>Zet {$fc} en {$key} in <code>/ssl/</code> (bijv. met de Samba- of File editor-add-on).</li>
             <li>In <code>configuration.yaml</code>:</li></ol><pre>http:
   ssl_certificate: /ssl/{$n}.fullchain.pem
