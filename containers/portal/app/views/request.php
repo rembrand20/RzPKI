@@ -15,7 +15,7 @@
   <noscript><div class="actions"><button>Template kiezen</button></div></noscript>
 </form>
 
-<form method="post" action="/request" enctype="multipart/form-data" class="card"><?= csrf_field() ?>
+<form method="post" action="/request" enctype="multipart/form-data" class="card" data-preview="/request/preview"><?= csrf_field() ?>
   <input type="hidden" name="template" value="<?= (int)$t['id'] ?>">
   <h2>2. Gegevens <span class="small mute">— <?= e($t['name']) ?></span></h2>
   <dl class="small">
@@ -55,6 +55,7 @@
         een beheerder alleen met de aparte kluissleutel. <?= $t['export'] === 'once'
           ? 'Bij dit template download je de sleutel <b>één keer</b>; daarna wordt hij van de server gewist.'
           : 'Na uitgifte download je sleutel + certificaat zo vaak als nodig. De sleutel wordt gewist bij intrekken en 30 dagen na verlopen.' ?></p>
+      <div class="pv" data-pv="generate" hidden aria-live="polite"></div>
     </div>
     <?php endif; ?>
     <?php if ($csrOk): ?>
@@ -64,11 +65,13 @@
       <p class="small mute">CN en SAN's komen uit de CSR. Toegestane sleutels: <?= e(implode(', ', array_map(fn($k) => Crypto::KEY_TYPES[$k], $t['key_types']))) ?>.
         Windows: <span class="mono">certreq -new</span>, Linux: <span class="mono">openssl req -new</span> of de <a href="/downloads">rzpki CLI</a>
         (<span class="mono">rzpki request --template <?= e($t['slug']) ?></span>).</p>
+      <div class="pv" data-pv="csr" hidden aria-live="polite"></div>
     </div>
     <?php endif; ?>
   </div>
   <label>Notitie <span class="hint">optioneel, voor de goedkeurder</span></label><input type="text" name="note" maxlength="500">
-  <div class="actions"><button class="primary"><?= $t['approval'] === 'auto' ? 'Aanvragen en uitgeven' : 'Aanvraag indienen' ?></button></div>
+  <div class="actions"><button class="primary" data-pv-submit><?= $t['approval'] === 'auto' ? 'Aanvragen en uitgeven' : 'Aanvraag indienen' ?></button>
+    <span class="small err-c" data-pv-blocked hidden>Los eerst de problemen hierboven op.</span></div>
 </form>
 <?php endif; ?>
 <?php if ($others): ?>

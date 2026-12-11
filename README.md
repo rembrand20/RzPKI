@@ -144,6 +144,13 @@ intermediate worden geweigerd. Passkeys werken alleen via de FQDN.
 | **Portal** → Aanvragen | kies een **template**; sleutel door portal of eigen CSR | via **Pending**, of automatisch als het template dat zegt |
 | **`rzpki` CLI / API** | servers (Linux/Windows), scripts; `--template` | via Pending, automatisch volgens het template, of met een *auto-approve* token (alleen beheerder) |
 
+**Voorbeeld vóór het indienen.** Zodra je in het portal een CSR plakt of een bestand kiest (of bij een sleutel van het portal de naam invult), zie je meteen wat er in het certificaat komt:
+naam, SAN's, geldigheid, doel, sleutel en de CA die het uitgeeft. Bij een CSR zie je ook de inhoud van de CSR zelf: velden, sleutel, of de handtekening klopt en de SHA-256 van de publieke sleutel, zodat je kunt nagaan of de CSR bij de sleutel op je apparaat hoort.
+Velden die het template vervangt of weglaat (bijv. een andere organisatie) worden genoemd.
+De aanvraag wordt direct getoetst aan dezelfde regels als bij het indienen. Bij een harde fout (sleuteltype, wildcard, domein, geldigheid) kun je niet indienen.
+Bij zachte punten krijg je een waarschuwing: de CN staat niet bij de SAN's, er zijn geen SAN's, er bestaat al een geldig certificaat voor die naam (dan wijst hij je op **Vernieuwen**) of je hebt al een aanvraag in behandeling.
+Plak je per ongeluk een certificaat of een privésleutel, dan zegt het portal dat ook. Er wordt niets opgeslagen.
+
 ### Certificaattemplates
 
 Elk certificaat komt uit een **template** (Beheer → **Templates**). Je kunt ze aanmaken, aanpassen, kopiëren en uitzetten.

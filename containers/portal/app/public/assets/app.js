@@ -419,4 +419,57 @@
       box.querySelectorAll('[data-deploy-panel]').forEach(function (p) { p.hidden = p.getAttribute('data-deploy-panel') !== sel.value; });
     });
   });
+  // ---- voorbeeld van de aanvraag (CSR of sleutel van het portal) terwijl je invult
+  document.querySelectorAll('form[data-preview]').forEach(function (form) {
+    var url = form.getAttribute('data-preview'), seq = 0, timer = null, result = {};
+    var btn = form.querySelector('[data-pv-submit]'), blocked = form.querySelector('[data-pv-blocked]');
+    var mode = function () {
+      var r = form.querySelector('input[name=mode]:checked');
+      if (r) { return r.value; }
+      return form.querySelector('[data-pv="csr"]') ? 'csr' : 'generate';
+    };
+    var gate = function () {
+      var bad = (result[mode()] || 0) > 0;
+      if (btn) { btn.disabled = bad; }
+      if (blocked) { blocked.hidden = !bad; }
+    };
+    var run = function () {
+      var m = mode(), box = form.querySelector('[data-pv="' + m + '"]');
+      if (!box) { return; }
+      var body = new URLSearchParams(), n = ++seq;
+      ['_token', 'template', 'days', 'cn', 'sans', 'key_type', 'csr'].forEach(function (k) {
+        var el = form.querySelector('[name="' + k + '"]');
+        if (el) { body.append(k, el.value); }
+      });
+      body.append('mode', m);
+      box.classList.add('busy');
+      fetch(url, { method: 'POST', credentials: 'same-origin', body: body })
+        .then(function (r) { return r.json(); })
+        .then(function (j) {
+          if (n !== seq) { return; }
+          box.classList.remove('busy');
+          if (j.error) { box.hidden = true; result[m] = 0; gate(); return; }
+          box.innerHTML = j.html || '';
+          box.hidden = !j.html;
+          result[m] = j.state === 'empty' ? 0 : j.errors;
+          gate();
+        })
+        .catch(function () { if (n === seq) { box.classList.remove('busy'); result[m] = 0; gate(); } });
+    };
+    var later = function () { clearTimeout(timer); timer = setTimeout(run, 400); };
+    form.addEventListener('input', function (ev) { if (ev.target.name !== 'note') { later(); } });
+    form.addEventListener('change', function (ev) {
+      if (ev.target.name === 'csr_file' && ev.target.files && ev.target.files[0]) {
+        var f = ev.target.files[0], ta = form.querySelector('textarea[name=csr]');
+        if (f.size > 65536) { return; }
+        var rd = new FileReader();
+        rd.onload = function () { ta.value = String(rd.result); ev.target.value = ''; run(); };
+        rd.readAsText(f);
+        return;
+      }
+      if (ev.target.name === 'mode') { gate(); run(); return; }
+      if (ev.target.name !== 'note') { later(); }
+    });
+    run();
+  });
 })();

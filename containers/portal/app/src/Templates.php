@@ -338,49 +338,64 @@ final class Templates
      */
     public static function check(array $t, array $info, array $u, ?int $days, bool $generated): int
     {
+        $p = self::problems($t, $info, $u, $days, $generated);
+        if ($p) {
+            throw new HttpError($p[0][0], $p[0][1]);
+        }
+        return $days ?: $t['days'];
+    }
+
+    /**
+     * Alle regels van het template, getoetst aan een CSR (of de gegevens voor een sleutel van het portal).
+     * Dezelfde regels voor indienen (check) en de voorbeeldweergave (Preview).
+     * @return list<array{0:int,1:string}> [HTTP-code, melding]
+     */
+    public static function problems(array $t, array $info, array $u, ?int $days, bool $generated): array
+    {
+        $out = [];
         if (!self::allowed($t, $u)) {
-            throw new HttpError(403, "Je mag het template \"{$t['name']}\" niet gebruiken.");
+            $out[] = [403, "Je mag het template \"{$t['name']}\" niet gebruiken."];
         }
         if ($generated && $t['key_source'] === 'csr') {
-            throw new HttpError(400, "Bij \"{$t['name']}\" maak je de sleutel zelf (eigen CSR of de CLI); het portal bewaart hem niet.");
+            $out[] = [400, "Bij \"{$t['name']}\" maak je de sleutel zelf (eigen CSR of de CLI); het portal bewaart hem niet."];
         }
         if (!$generated && $t['key_source'] === 'portal') {
-            throw new HttpError(400, "Bij \"{$t['name']}\" maakt het portal de sleutel; een eigen CSR kan niet.");
+            $out[] = [400, "Bij \"{$t['name']}\" maakt het portal de sleutel; een eigen CSR kan niet."];
         }
         $keyOk = array_filter($t['key_types'], fn($k) => (self::KEY_CSR[$k] ?? '') === $info['key']);
         if (!$keyOk) {
-            throw new HttpError(400, "Sleuteltype {$info['key']} is niet toegestaan bij \"{$t['name']}\". Toegestaan: "
-                . implode(', ', array_map(fn($k) => Crypto::KEY_TYPES[$k], $t['key_types'])) . '.');
+            $out[] = [400, "Sleuteltype {$info['key']} is niet toegestaan bij \"{$t['name']}\". Toegestaan: "
+                . implode(', ', array_map(fn($k) => Crypto::KEY_TYPES[$k], $t['key_types'])) . '.'];
         }
         $s = $info['sans'];
         foreach (['dns' => 'DNS-namen', 'ip' => 'IP-adressen', 'email' => 'e-mailadressen'] as $k => $l) {
             if ($s[$k] && !$t['san'][$k]) {
-                throw new HttpError(400, "\"{$t['name']}\" staat geen $l als SAN toe.");
+                $out[] = [400, "\"{$t['name']}\" staat geen $l als SAN toe."];
             }
         }
         if ($t['san']['required'] && !Crypto::flatSans($s)) {
             $types = implode(' of ', array_keys(array_filter(['DNS-naam' => $t['san']['dns'], 'IP-adres' => $t['san']['ip'],
                 'e-mailadres' => $t['san']['email']])));
-            throw new HttpError(400, "\"{$t['name']}\" heeft minimaal één SAN nodig ($types).");
+            $out[] = [400, "\"{$t['name']}\" heeft minimaal één SAN nodig ($types)."];
         }
         foreach ($s['dns'] as $d) {
             if (str_starts_with($d, '*.') && !$t['san']['wildcard']) {
-                throw new HttpError(400, "Wildcards ($d) zijn niet toegestaan bij \"{$t['name']}\".");
+                $out[] = [400, "Wildcards ($d) zijn niet toegestaan bij \"{$t['name']}\"."];
             }
             if (!self::domainOk(ltrim($d, '*.'), $t)) {
-                throw new HttpError(400, "$d valt buiten de toegestane domeinen van \"{$t['name']}\": " . implode(', ', $t['domains']) . '.');
+                $out[] = [400, "$d valt buiten de toegestane domeinen van \"{$t['name']}\": " . implode(', ', $t['domains']) . '.'];
             }
         }
         foreach ($s['email'] as $m) {
             if (!self::domainOk(substr($m, strpos($m, '@') + 1), $t)) {
-                throw new HttpError(400, "$m valt buiten de toegestane domeinen van \"{$t['name']}\": " . implode(', ', $t['domains']) . '.');
+                $out[] = [400, "$m valt buiten de toegestane domeinen van \"{$t['name']}\": " . implode(', ', $t['domains']) . '.'];
             }
         }
         $days = $days ?: $t['days'];
         if ($days < 1 || $days > $t['max_days']) {
-            throw new HttpError(400, "Geldigheid bij \"{$t['name']}\": 1 tot {$t['max_days']} dagen.");
+            $out[] = [400, "Geldigheid bij \"{$t['name']}\": 1 tot {$t['max_days']} dagen."];
         }
-        return $days;
+        return $out;
     }
 
     /** Wat het portal in het token meegeeft (onderwerp, KU, EKU, AIA). */

@@ -316,3 +316,79 @@ function alert_list(array $alerts): void
     }
     echo '</div>';
 }
+
+/** Voorbeeld van de aanvraag (POST /request/preview): CSR-inhoud, controle tegen het template en het certificaat. */
+function preview_box(array $p, string $mode): string
+{
+    ob_start();
+    if ($p['state'] === 'invalid') {
+        echo '<div class="pv-head pv-err"><b>Niet leesbaar</b><span>' . e($p['errors'][0] ?? '') . '</span></div>';
+        return (string)ob_get_clean();
+    }
+    $c = $p['cert'];
+    $sanList = function (array $s): string {
+        $o = '';
+        foreach (['dns' => 'DNS', 'ip' => 'IP', 'email' => 'e-mail'] as $k => $l) {
+            foreach ($s[$k] as $v) {
+                $o .= '<li><span class="pill p-mute">' . $l . '</span> <span class="mono">' . e($v) . '</span></li>';
+            }
+        }
+        return $o !== '' ? '<ul class="pv-sans">' . $o . '</ul>' : '<span class="mute">geen</span>';
+    };
+    $n = count($p['errors']);
+    if ($n) {
+        echo '<div class="pv-head pv-err"><b>' . ($n === 1 ? 'Dit gaat niet lukken' : "$n problemen") . '</b><span>Pas de '
+            . ($mode === 'csr' ? 'CSR' : 'gegevens') . ' aan; zo wordt de aanvraag geweigerd.</span></div>';
+    } else {
+        echo '<div class="pv-head pv-ok"><b>Voldoet aan het template</b><span>'
+            . ($c['approval'] === 'auto' ? 'Het certificaat wordt na indienen direct uitgegeven.' : 'Na indienen moet een goedkeurder de aanvraag nog goedkeuren.')
+            . '</span></div>';
+    }
+    if ($n || $p['warnings']) {
+        echo '<ul class="pv-checks">';
+        foreach ($p['errors'] as $m) {
+            echo '<li class="bad">' . e($m) . '</li>';
+        }
+        foreach ($p['warnings'] as $w) {
+            $w = is_array($w) ? $w : ['text' => $w, 'href' => '', 'action' => ''];
+            echo '<li class="warn">' . e($w['text']) . ($w['href'] !== '' ? ' <a href="' . e($w['href']) . '">' . e($w['action']) . '</a>' : '') . '</li>';
+        }
+        echo '</ul>';
+    }
+    echo '<div class="pv-cols">';
+    echo '<div><h3>Wat er in het certificaat komt</h3><dl>';
+    foreach ($c['subject'] as [$l, $v]) {
+        echo '<dt>' . e($l) . '</dt><dd>' . e($v) . '</dd>';
+    }
+    echo '<dt>SAN\'s</dt><dd>' . $sanList($c['sans']) . '</dd>';
+    echo '<dt>Geldig</dt><dd>' . date('d-m-Y', $c['from']) . ' t/m ' . date('d-m-Y', $c['to']) . ' <span class="small mute">(' . (int)$c['days'] . ' dagen'
+        . ($c['cut'] ? ', ingekort' : '') . ')</span></dd>';
+    echo '<dt>Doel</dt><dd>' . e(implode(', ', $c['eku'])) . '</dd>';
+    echo '<dt>Sleutel</dt><dd>' . e($c['key']) . ' <span class="small mute">· ' . e(implode(', ', $c['ku'])) . '</span></dd>';
+    if ($c['issuer'] !== '') {
+        echo '<dt>Uitgegeven door</dt><dd>' . e($c['issuer']) . '</dd>';
+    }
+    echo '</dl>';
+    if ($c['dropped']) {
+        echo '<p class="small mute">' . implode('<br>', array_map('RzPKI\e', $c['dropped'])) . '</p>';
+    }
+    echo '</div>';
+    if ($p['csr']) {
+        $r = $p['csr'];
+        echo '<div><h3>Wat er in de CSR staat</h3><dl>';
+        foreach ($r['subject'] as [$l, $v]) {
+            echo '<dt>' . e($l) . '</dt><dd>' . e($v) . '</dd>';
+        }
+        echo '<dt>SAN\'s</dt><dd>' . $sanList($r['sans']) . '</dd>';
+        echo '<dt>Sleutel</dt><dd>' . e($r['key']) . '</dd>';
+        echo '<dt>Handtekening</dt><dd>' . e($r['sigalg']) . ' ' . ($r['sig_ok'] ? '<span class="pill p-ok">klopt</span>' : '<span class="pill p-err">klopt niet</span>') . '</dd>';
+        echo '<dt>Publieke sleutel</dt><dd><span class="mono small pv-fp">SHA-256 ' . e($r['pub_sha256']) . '</span>'
+            . '<div class="hint">Zelfde waarde op je apparaat? <span class="mono">openssl pkey -in sleutel.key -pubout -outform der | sha256sum</span></div></dd>';
+        echo '</dl></div>';
+    }
+    echo '</div>';
+    if ($p['csr']) {
+        echo '<details class="pv-raw"><summary class="small">Alles tonen (zoals <span class="mono">openssl req -text</span>)</summary><pre>' . e($p['csr']['text']) . '</pre></details>';
+    }
+    return (string)ob_get_clean();
+}

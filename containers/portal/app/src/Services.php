@@ -113,6 +113,23 @@ final class Requests
         return $id;
     }
 
+    /** CN als SAN toevoegen als het template dat zegt en het een geldige naam, IP of e-mailadres is (en dat type mag). */
+    public static function withCnSan(array $t, string $cn, array $sans): array
+    {
+        if ($t['san']['cn_as_san'] && $cn !== '' && !preg_match('/[\s,;]/', $cn)) {
+            try {
+                $cs = Crypto::parseSans($cn);
+                foreach (['dns', 'ip', 'email'] as $k) {
+                    if ($t['san'][$k]) {
+                        $sans[$k] = array_values(array_unique([...$cs[$k], ...$sans[$k]]));
+                    }
+                }
+            } catch (HttpError) {
+            }
+        }
+        return $sans;
+    }
+
     public static function get(int $id): ?array
     {
         $st = App::$db->prepare('SELECT * FROM requests WHERE id = ?');

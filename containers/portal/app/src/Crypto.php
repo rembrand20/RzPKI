@@ -118,6 +118,35 @@ final class Crypto
         return ['pem' => $pem, 'cn' => is_array($cn) ? $cn[0] : $cn, 'subject' => $subj, 'sans' => $sans, 'key' => $key];
     }
 
+    /** Handtekening, algoritme, vingerafdruk van de publieke sleutel en de leesbare inhoud van een CSR. */
+    public static function csrDetails(string $pem): array
+    {
+        $run = function (array $args) use ($pem): array {
+            $p = proc_open(['openssl', 'req', '-noout', ...$args], [['pipe', 'r'], ['pipe', 'w'], ['pipe', 'w']], $pipes);
+            fwrite($pipes[0], $pem);
+            fclose($pipes[0]);
+            $out = (string)stream_get_contents($pipes[1]);
+            $err = (string)stream_get_contents($pipes[2]);
+            fclose($pipes[1]);
+            fclose($pipes[2]);
+            return [proc_close($p), $out . $err];
+        };
+        [$code, $v] = $run(['-verify']);
+        [, $text] = $run(['-text']);
+        $text = (string)preg_replace('/^(\s*)(Modulus|pub|Signature Value):\n( +[0-9a-f:]+\n)+/mi', '$1$2: …' . "\n", $text);
+        $sha = '';
+        $pub = @openssl_csr_get_public_key($pem);
+        if ($pub && ($d = openssl_pkey_get_details($pub)) && preg_match('/-----BEGIN PUBLIC KEY-----(.+)-----END PUBLIC KEY-----/s', $d['key'], $m)) {
+            $sha = strtoupper(implode(':', str_split(hash('sha256', (string)base64_decode(preg_replace('/\s+/', '', $m[1]))), 2)));
+        }
+        return [
+            'sig_ok' => $code === 0 && preg_match('/verify OK/i', $v) === 1,
+            'sigalg' => preg_match('/Signature Algorithm:\s*(\S+)/', $text, $mm) ? $mm[1] : '',
+            'pub_sha256' => $sha,
+            'text' => trim(mb_substr($text, 0, 20000)),
+        ];
+    }
+
     public static function certInfo(string $pem): array
     {
         $x = openssl_x509_parse($pem);

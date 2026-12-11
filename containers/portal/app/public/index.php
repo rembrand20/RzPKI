@@ -18,6 +18,7 @@ require __DIR__ . '/../src/Mailer.php';
 require __DIR__ . '/../src/Ops.php';
 require __DIR__ . '/../src/Network.php';
 require __DIR__ . '/../src/Monitor.php';
+require __DIR__ . '/../src/Preview.php';
 require __DIR__ . '/../views/_ui.php';
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
@@ -1139,6 +1140,19 @@ route('POST', '/request/access/(\d+)/withdraw', function (string $id) {
     App::flash('Verzoek ingetrokken.');
     redirect('/request#toegang');
 });
+route('POST', '/request/preview', function () {
+    App::checkCsrf();
+    $u = App::require();
+    $t = Templates::get((int)post('template'));
+    if (!$t || !Templates::allowed($t, $u)) {
+        App::json(['error' => 'Onbekend template.'], 400);
+    }
+    $mode = $t['key_source'] === 'csr' ? 'csr' : ($t['key_source'] === 'portal' ? 'generate' : (post('mode') === 'csr' ? 'csr' : 'generate'));
+    $p = Preview::build($t, $u, $mode, ['csr' => post('csr'), 'cn' => post('cn'), 'sans' => post('sans'),
+        'key_type' => post('key_type'), 'days' => post('days')]);
+    App::json(['state' => $p['state'], 'errors' => count($p['errors']),
+        'html' => $p['state'] === 'empty' ? '' : preview_box($p, $mode)]);
+});
 route('POST', '/request', function () {
     App::checkCsrf();
     $u = App::require();
@@ -1159,18 +1173,7 @@ route('POST', '/request', function () {
         if ($cn === '' || mb_strlen($cn) > 64) {
             throw new HttpError(400, 'Common Name is verplicht (max 64 tekens).');
         }
-        $sans = Crypto::parseSans(post('sans'));
-        if ($t['san']['cn_as_san'] && !preg_match('/[\s,;]/', $cn)) {
-            try { // CN als SAN toevoegen als het een geldige naam, IP of e-mailadres is (en dat type mag)
-                $cs = Crypto::parseSans($cn);
-                foreach (['dns', 'ip', 'email'] as $k) {
-                    if ($t['san'][$k]) {
-                        $sans[$k] = array_values(array_unique([...$cs[$k], ...$sans[$k]]));
-                    }
-                }
-            } catch (HttpError) {
-            }
-        }
+        $sans = Requests::withCnSan($t, $cn, Crypto::parseSans(post('sans')));
         $kt = post('key_type', $t['key_default']);
         if (!in_array($kt, $t['key_types'], true)) {
             throw new HttpError(400, 'Dit sleuteltype is niet toegestaan bij dit template.');
