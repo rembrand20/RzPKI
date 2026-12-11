@@ -328,24 +328,51 @@ final class Monitor
             'update' => ['available' => !empty($ops['version']['available']), 'current' => (string)($ops['version']['current'] ?? ''),
                 'latest' => (string)($ops['version']['latest'] ?? '')],
         ];
-        $p = [];
-        if (!$s['ca']['online'] && App::setting('ica_installed') === '1') {
-            $p[] = 'De intermediate CA draait niet.';
+        // meldingen: [ernst, titel, uitleg, link, knoptekst]
+        $al = [];
+        $add = function (string $sev, string $title, string $text = '', string $href = '', string $btn = '') use (&$al) {
+            $al[] = ['sev' => $sev, 'title' => $title, 'text' => $text, 'href' => $href, 'action' => $btn];
+        };
+        if (App::setting('root_installed') !== '1' || App::setting('ica_installed') !== '1') {
+            $add('warn', 'De PKI is nog niet volledig geïnstalleerd', 'Installeer de root en de intermediate CA om certificaten uit te geven.', '/pki', 'Naar PKI-installatie');
+        } elseif (!$s['ca']['online']) {
+            $add('err', 'De intermediate CA draait niet', 'Er kunnen nu geen certificaten worden uitgegeven of vernieuwd (ook ACME niet).', '/pki', 'Naar PKI');
+        }
+        if ($s['crl']['days'] !== null && $s['crl']['days'] < 30) {
+            $add($s['crl']['days'] < 7 ? 'err' : 'warn', 'De root-CRL ' . self::when((int)$s['crl']['days']),
+                'Zet de root kort aan en vernieuw de CRL, anders kunnen programma\'s je certificaten weigeren.', '/pki', 'Root-CRL vernieuwen');
         }
         if ($s['certs']['expiring_7']) {
-            $p[] = $s['certs']['expiring_7'] . ' certificaat/certificaten verlopen binnen 7 dagen.';
-        }
-        if ($s['crl']['days'] !== null && $s['crl']['days'] < 14) {
-            $p[] = 'De root-CRL ' . self::when((int)$s['crl']['days']) . '.';
+            $add('err', $s['certs']['expiring_7'] . ($s['certs']['expiring_7'] === 1 ? ' certificaat verloopt' : ' certificaten verlopen') . ' binnen 7 dagen',
+                implode(', ', array_map(fn($c) => "{$c['cn']} ({$c['days']} d)", array_filter($s['certs']['expiring'], fn($c) => $c['days'] < 7))), '/certs', 'Bekijken');
+        } elseif ($s['certs']['expiring_30']) {
+            $add('warn', $s['certs']['expiring_30'] . ($s['certs']['expiring_30'] === 1 ? ' certificaat verloopt' : ' certificaten verlopen') . ' binnen 30 dagen',
+                implode(', ', array_map(fn($c) => "{$c['cn']} ({$c['days']} d)", array_slice($s['certs']['expiring'], 0, 5))), '/certs', 'Bekijken');
         }
         if ($net['errors']) {
-            $p[] = $net['errors'] . ' dienst(en) op het netwerk met een fout.';
+            $add('err', $net['errors'] . ($net['errors'] === 1 ? ' dienst' : ' diensten') . ' op het netwerk met een fout', 'Bijvoorbeeld niet vertrouwd, verlopen, of een naam die niet klopt.', '/network?f=problems', 'Bekijken');
+        } elseif ($net['problems']) {
+            $add('warn', $net['problems'] . ($net['problems'] === 1 ? ' dienst' : ' diensten') . ' op het netwerk met een waarschuwing', 'Bijvoorbeeld een onvolledige keten of een certificaat dat binnenkort verloopt.', '/network?f=problems', 'Bekijken');
+        } elseif (!$net['last']) {
+            $add('info', 'Het netwerk is nog niet gescand', 'Laat de portal zoeken welke certificaten er op je apparaten staan, en of ze kloppen.', '/network', 'Netwerkscan instellen');
         }
         if ($s['backup']['last_state'] === 'failed') {
-            $p[] = 'De laatste backup is mislukt.';
-        } elseif (App::setting('backup_auto') === '1' && ($s['backup']['age_days'] ?? 99) > (App::setting('backup_freq') === 'weekly' ? 8 : 2)) {
-            $p[] = 'Er is te lang geen backup gemaakt.';
+            $add('err', 'De laatste backup is mislukt', 'Bekijk het log op de backuppagina.', '/backup', 'Naar backup');
+        } elseif ($s['backup']['last_ok'] === null) {
+            $add('warn', 'Er is nog geen backup gemaakt', App::setting('backup_auto') === '1' ? 'De automatische backup heeft nog niet gedraaid.' : 'Maak een herstelsleutel en zet automatische backups aan.', '/backup', 'Backup instellen');
+        } elseif (($s['backup']['age_days'] ?? 0) > (App::setting('backup_freq') === 'weekly' ? 8 : 2)) {
+            $add('warn', 'De laatste backup is ' . $s['backup']['age_days'] . ' dagen oud', App::setting('backup_auto') === '1' ? 'De automatische backup lijkt niet te draaien.' : 'Automatische backups staan uit.', '/backup', 'Naar backup');
         }
+        if ($s['pending']) {
+            $add('info', $s['pending'] . ($s['pending'] === 1 ? ' aanvraag wacht' : ' aanvragen wachten') . ' op goedkeuring', '', '/pending', 'Beoordelen');
+        }
+        if ($s['update']['available']) {
+            $add('info', 'Update beschikbaar: ' . $s['update']['latest'], 'Je draait nu ' . $s['update']['current'] . '.', '/updates', 'Bekijken');
+        }
+        $rank = ['err' => 0, 'warn' => 1, 'info' => 2];
+        usort($al, fn($x, $y) => $rank[$x['sev']] <=> $rank[$y['sev']]);
+        $s['alerts'] = $al;
+        $p = array_values(array_map(fn($x) => $x['title'] . '.', array_filter($al, fn($x) => $x['sev'] !== 'info')));
         $s['problems'] = $p;
         $s['ok'] = !$p;
         $s['time'] = date('c');

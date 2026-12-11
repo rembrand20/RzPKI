@@ -37,7 +37,7 @@ $nav = function (string $href, string $icon, string $label, bool $on, string $ex
   <?= Brand::hudBg() ?>
   <div class="login-col<?= !empty($wide) ? ' wide' : '' ?>">
     <div class="brand-big"><?= Brand::logo(true) ?></div>
-    <?php foreach ($flashes as [$k, $m]): ?><div class="flash <?= e($k) ?>"><?= e($m) ?></div><?php endforeach; ?>
+    <?php foreach ($flashes as [$k, $m]) flash_box($k, $m); ?>
     <?= $content ?>
     <div class="theme-seg small-seg" role="group" aria-label="Thema">
       <button type="button" data-theme-set="auto">Auto</button><button type="button" data-theme-set="light">Licht</button><button type="button" data-theme-set="dark">Donker</button>
@@ -86,7 +86,7 @@ $nav = function (string $href, string $icon, string $label, bool $on, string $ex
   </div>
 </aside>
 <main>
-<?php foreach ($flashes as [$k, $m]): ?><div class="flash <?= e($k) ?>"><?= e($m) ?></div><?php endforeach; ?>
+<?php foreach ($flashes as [$k, $m]) flash_box($k, $m); ?>
 <?= $content ?>
 </main>
 </div>

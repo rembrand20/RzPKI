@@ -1,12 +1,18 @@
 <?php namespace RzPKI; $title = 'Dashboard'; ?>
 <h1>Dashboard</h1>
-<?php if ($s['root_installed'] !== '1' || $s['ica_installed'] !== '1'): ?>
-  <div class="flash warn">De PKI is nog niet volledig geïnstalleerd.
-  <?php if ($user['role'] === 'admin'): ?><a href="/pki">Ga naar PKI-installatie →</a><?php endif; ?></div>
-<?php endif; ?>
-<?php if ($crl && $crl['days'] !== null && $crl['days'] < 30): ?>
-  <div class="flash <?= $crl['days'] < 7 ? 'err' : 'warn' ?>">De root-CRL verloopt over <?= (int)$crl['days'] ?> dagen (<?= fmt_ts($crl['next']) ?>). Vernieuw hem via PKI → Root-CRL vernieuwen.</div>
-<?php endif; ?>
+<?php if ($mon) {
+    alert_list($mon['alerts']);
+} else {
+    $al = [];
+    if ($s['root_installed'] !== '1' || $s['ica_installed'] !== '1') {
+        $al[] = ['sev' => 'warn', 'title' => 'De PKI is nog niet volledig geïnstalleerd', 'text' => 'Een beheerder moet de installatie nog afronden.', 'href' => '', 'action' => ''];
+    }
+    if ($crl && $crl['days'] !== null && $crl['days'] < 30) {
+        $al[] = ['sev' => $crl['days'] < 7 ? 'err' : 'warn', 'title' => 'De root-CRL verloopt over ' . (int)$crl['days'] . ' dagen',
+            'text' => 'Op ' . fmt_ts($crl['next']) . '. Een beheerder moet hem vernieuwen.', 'href' => '', 'action' => ''];
+    }
+    alert_list($al);
+} ?>
 <div class="grid">
   <div class="card"><div class="stat"><?= $stats['valid'] ?><small>Geldige certificaten</small></div></div>
   <div class="card"><div class="stat warn-c"><?= $stats['expiring'] ?><small>Verlopen binnen 30 dagen</small></div></div>
@@ -14,7 +20,6 @@
   <div class="card"><div class="stat"><?= $stats['revoked'] ?><small>Ingetrokken</small></div></div>
 </div>
 <?php if ($mon): $b = $mon['backup']; $n = $mon['network']; ?>
-<?php if ($mon['problems']): ?><div class="flash warn"><strong>Let op:</strong> <?= e(implode(' ', $mon['problems'])) ?></div><?php endif; ?>
 <div class="grid">
   <a class="card" href="/network"><div class="stat <?= $n['errors'] ? 'err-c' : ($n['problems'] ? 'warn-c' : 'ok-c') ?>"><?= $n['last'] ? $n['problems'] : '–' ?><small><?= $n['last'] ? 'Netwerk: diensten met een probleem (van ' . $n['total'] . ')' : 'Netwerk nog niet gescand' ?></small></div></a>
   <a class="card" href="/backup"><div class="stat <?= $b['last_state'] === 'failed' ? 'err-c' : ($b['last_ok'] === null || $b['age_days'] > 7 ? 'warn-c' : 'ok-c') ?>"><?= $b['last_ok'] === null ? '–' : ($b['age_days'] === 0 ? 'vandaag' : $b['age_days'] . ' d') ?><small><?= $b['last_state'] === 'failed' ? 'Laatste backup mislukt' : ($b['last_ok'] === null ? 'Nog geen geslaagde backup' : 'Laatste geslaagde backup') ?></small></div></a>

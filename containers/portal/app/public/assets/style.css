@@ -219,3 +219,16 @@ details.deploy select{max-width:340px;margin:8px 0}
 .login-col.wide{width:min(760px,100%)}
 .trust-top{display:flex;gap:18px;align-items:center;flex-wrap:wrap;margin:10px 0}.trust-qr{text-align:center}.trust-qr svg{display:block;border-radius:8px}
 .trust-top dl{flex:1 1 260px;margin:0}
+/* meldingen bovenaan */
+.alerts{display:flex;flex-direction:column;gap:8px;margin:0 0 18px}
+.alert{--c:var(--brand);--bg:color-mix(in srgb,var(--brand) 9%,var(--card));display:flex;align-items:center;gap:12px;padding:11px 14px;
+  border:1px solid color-mix(in srgb,var(--c) 28%,transparent);border-left:4px solid var(--c);border-radius:10px;background:var(--bg)}
+.alert>svg{flex:none;width:22px;height:22px;fill:none;stroke:var(--c);stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.alert .a-body{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
+.alert .a-body strong{color:var(--ink);font-weight:650}.alert .a-body span{color:var(--mute);font-size:13.5px;overflow-wrap:anywhere}
+.alert .btn{flex:none;background:var(--card);border-color:color-mix(in srgb,var(--c) 35%,var(--line));color:var(--c)}
+.alert .btn:hover{background:color-mix(in srgb,var(--c) 10%,var(--card))}
+.alert.a-err{--c:var(--err);--bg:var(--err-bg)}.alert.a-warn{--c:var(--warn);--bg:var(--warn-bg)}.alert.a-ok{--c:var(--ok);--bg:var(--ok-bg)}
+@media (max-width:640px){.alert{flex-wrap:wrap}.alert .btn{margin-left:34px}}
+.flash.alert{margin:0 0 12px;white-space:normal}.flash.alert .a-msg{color:var(--ink);font-size:14.5px;white-space:pre-line}
+.login-col .flash.alert{margin:0 0 6px}
