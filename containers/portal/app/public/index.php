@@ -16,6 +16,8 @@ require __DIR__ . '/../src/KeyVault.php';
 require __DIR__ . '/../src/Templates.php';
 require __DIR__ . '/../src/Mailer.php';
 require __DIR__ . '/../src/Ops.php';
+require __DIR__ . '/../src/Network.php';
+require __DIR__ . '/../src/Monitor.php';
 require __DIR__ . '/../views/_ui.php';
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
@@ -72,6 +74,59 @@ foreach ($publicFiles as $p => [$file, $mime]) {
         App::download($c, basename($p), $mime);
     });
 }
+// Root installeren: werkt ook via http (onder /ca/), zodat een nieuw apparaat de pagina kan openen.
+function trust_root_info(): ?array
+{
+    $pem = Pki::publicFile('root.crt.pem');
+    if (!$pem || !($x = openssl_x509_parse($pem))) {
+        return null;
+    }
+    return ['cn' => $x['subject']['CN'] ?? '', 'not_after' => $x['validTo_time_t'],
+        'sha256' => implode(':', str_split(strtoupper((string)openssl_x509_fingerprint($pem, 'sha256')), 2)), 'pem' => $pem];
+}
+route('GET', '/ca', function () {
+    App::view('trust', ['root' => trust_root_info()]);
+});
+route('GET', '/trust', fn() => redirect('/ca'));
+route('GET', '/ca/root\.mobileconfig', function () {
+    $r = trust_root_info() ?? throw new HttpError(404, 'Nog niet beschikbaar');
+    $der = base64_encode((string)Pki::publicFile('root.crt'));
+    $uuid = fn(string $seed) => vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split(substr(hash('sha256', $seed), 0, 32), 4));
+    $id = 'lan.rzpki.' . preg_replace('/[^a-z0-9.-]/', '', strtolower(App::setting('fqdn')));
+    $name = htmlspecialchars($r['cn'], ENT_XML1);
+    $org = htmlspecialchars(App::setting('org') ?: Brand::NAME, ENT_XML1);
+    $xml = <<<XML
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>PayloadContent</key>
+  <array>
+    <dict>
+      <key>PayloadCertificateFileName</key><string>root.crt</string>
+      <key>PayloadContent</key><data>$der</data>
+      <key>PayloadDescription</key><string>Root CA van $org</string>
+      <key>PayloadDisplayName</key><string>$name</string>
+      <key>PayloadIdentifier</key><string>$id.root</string>
+      <key>PayloadType</key><string>com.apple.security.root</string>
+      <key>PayloadUUID</key><string>{$uuid('cert' . $r['sha256'])}</string>
+      <key>PayloadVersion</key><integer>1</integer>
+    </dict>
+  </array>
+  <key>PayloadDescription</key><string>Installeert de root CA van $org, zodat certificaten van deze PKI vertrouwd worden.</string>
+  <key>PayloadDisplayName</key><string>$name</string>
+  <key>PayloadIdentifier</key><string>$id</string>
+  <key>PayloadOrganization</key><string>$org</string>
+  <key>PayloadRemovalDisallowed</key><false/>
+  <key>PayloadType</key><string>Configuration</string>
+  <key>PayloadUUID</key><string>{$uuid('profile' . $r['sha256'])}</string>
+  <key>PayloadVersion</key><integer>1</integer>
+</dict>
+</plist>
+XML;
+    header('Cache-Control: public, max-age=3600');
+    App::download($xml, Bundle::safeName($r['cn']) . '.mobileconfig', 'application/x-apple-aspen-config');
+});
 route('GET', '/crl/ica\.crl', function () {
     $c = Pki::icaCrl();
     if ($c === null) {
@@ -397,7 +452,7 @@ route('GET', '/', function () {
     $certs = App::setting('ica_installed') === '1' ? Certs::all() : [];
     $valid = array_filter($certs, fn($c) => $c['status'] === 'valid');
     $warn = Templates::warnBySerial();
-    $expiring = array_filter($valid, fn($c) => $c['not_after'] - time() < ($warn[$c['serial_hex']] ?? 30) * 86400);
+    $expiring = array_filter($valid, fn($c) => $c['not_after'] - time() < ($warn[$c['serial_hex']] ?? 30) * 86400 && !Monitor::renewed($c, $certs));
     usort($expiring, fn($a, $b) => $a['not_after'] <=> $b['not_after']);
     App::view('dashboard', [
         'stats' => ['valid' => count($valid), 'expiring' => count($expiring),
@@ -405,6 +460,7 @@ route('GET', '/', function () {
             'revoked' => count(array_filter($certs, fn($c) => $c['status'] === 'revoked'))],
         'expiring' => array_slice($expiring, 0, 10), 'recent' => array_slice($certs, 0, 8),
         'mine' => Requests::list($u['username'], null, 6), 'crl' => Pki::rootCrlInfo(),
+        'mon' => $u['role'] === 'admin' ? Monitor::status() : null,
     ]);
 });
 
@@ -432,13 +488,42 @@ route('GET', '/settings', function () {
     $old = $_SESSION['settings_old'] ?? [];
     unset($_SESSION['settings_old']);
     $mt = $_SESSION['mail_test'] ?? null;
-    unset($_SESSION['mail_test']);
+    $ht = $_SESSION['ha_test'] ?? null;
+    unset($_SESSION['mail_test'], $_SESSION['ha_test']);
     $ml = App::$db->query("SELECT ts, username, action, detail FROM audit WHERE action IN ('mail_sent', 'mail_failed', 'mail_test') ORDER BY id DESC LIMIT 15")->fetchAll();
-    App::view('settings', ['fields' => SETTING_FIELDS, 'old' => $old, 'mailTest' => $mt, 'mailLog' => $ml]);
+    App::view('settings', ['fields' => SETTING_FIELDS, 'old' => $old, 'mailTest' => $mt, 'mailLog' => $ml, 'haTest' => $ht]);
+});
+// Home Assistant testen met de waarden uit het formulier, zonder iets op te slaan.
+route('POST', '/settings/hatest', function () {
+    App::require('admin');
+    App::checkCsrf();
+    $old = ['ha_url' => substr(rtrim(post('ha_url'), '/'), 0, 300), 'ha_verify' => isset($_POST['ha_verify']) ? '1' : '0',
+        'ha_enabled' => isset($_POST['ha_enabled']) ? '1' : '0'];
+    $tk = trim((string)($_POST['ha_token'] ?? ''));
+    $c = ['url' => $old['ha_url'], 'token' => $tk !== '' ? $tk : App::unseal(App::setting('ha_token')), 'verify' => $old['ha_verify'] === '1'];
+    $res = ['ok' => false, 'error' => '', 'sensors' => [], 'at' => time()];
+    try {
+        if (!preg_match('#^https?://[A-Za-z0-9.\[\]:_-]{1,255}(/[A-Za-z0-9._~/-]*)?$#', $c['url'])) {
+            throw new \RuntimeException('Vul een geldig adres in, zoals http://homeassistant.thuis.lan:8123');
+        }
+        $res['sensors'] = array_keys(Monitor::haPush($c));
+        $res['ok'] = true;
+        App::audit('ha_test', 'OK: ' . $c['url']);
+    } catch (\Throwable $e) {
+        $res['error'] = $e->getMessage();
+        if (str_contains($res['error'], 'certificate') || str_contains($res['error'], 'SSL')) {
+            $res['error'] .= ' Tip: geef Home Assistant een certificaat van deze PKI (met de juiste naam), of zet de certificaatcontrole uit.';
+        }
+        App::audit('ha_test', 'MISLUKT: ' . $c['url'] . ': ' . $res['error']);
+    }
+    $_SESSION['ha_test'] = $res;
+    $_SESSION['settings_old'] = $old;
+    redirect('/settings#ha');
 });
 // Testmail met de waarden uit het formulier, zonder iets op te slaan.
 route('POST', '/settings/mailtest', function () {
     $me = App::require('admin');
+    App::checkCsrf();
     $old = [];
     foreach (['smtp_host', 'smtp_port', 'smtp_security', 'smtp_user', 'smtp_from', 'smtp_from_name', 'mail_test_to'] as $k) {
         $old[$k] = substr(post($k), 0, 300);
@@ -562,13 +647,31 @@ route('POST', '/settings', function () {
             $new[$k] = isset($_POST[$k]) ? '1' : '0';
         }
     }
+    if (array_key_exists('ha_url', $_POST)) {
+        $url = rtrim(post('ha_url'), '/');
+        if ($url !== '' && !preg_match('#^https?://[A-Za-z0-9.\[\]:_-]{1,255}(/[A-Za-z0-9._~/-]*)?$#', $url)) {
+            $errors[] = 'Home Assistant: gebruik een adres zoals http://homeassistant.thuis.lan:8123 of https://ha.thuis.lan.';
+        }
+        $new['ha_url'] = $url;
+        $new['ha_enabled'] = isset($_POST['ha_enabled']) ? '1' : '0';
+        $new['ha_verify'] = isset($_POST['ha_verify']) ? '1' : '0';
+        $tk = trim((string)($_POST['ha_token'] ?? ''));
+        if (isset($_POST['ha_token_clear'])) {
+            $new['ha_token'] = '';
+        } elseif ($tk !== '') {
+            $new['ha_token'] = App::seal($tk);
+        }
+        if ($new['ha_enabled'] === '1' && ($url === '' || ($tk === '' && App::setting('ha_token') === '' ) || isset($_POST['ha_token_clear']))) {
+            $errors[] = 'Home Assistant: vul het adres en een token in om de koppeling aan te zetten.';
+        }
+    }
     if ($errors) {
         foreach ($errors as $e) {
             App::flash($e, 'err');
         }
         App::flash('Er is niets opgeslagen. Je invoer staat nog in het formulier; pas de fout aan en sla opnieuw op.', 'err');
         $old = [];
-        foreach (array_merge(array_keys(SETTING_FIELDS), ['smtp_host', 'smtp_port', 'smtp_security', 'smtp_user', 'smtp_from', 'smtp_from_name']) as $k) {
+        foreach (array_merge(array_keys(SETTING_FIELDS), ['smtp_host', 'smtp_port', 'smtp_security', 'smtp_user', 'smtp_from', 'smtp_from_name', 'ha_url']) as $k) {
             if (isset($_POST[$k]) && is_string($_POST[$k])) {
                 $old[$k] = substr($_POST[$k], 0, 300);
             }
@@ -579,7 +682,7 @@ route('POST', '/settings', function () {
     $portalChanged = isset($new['portal_sans']) && $new['portal_sans'] !== $s['portal_sans'];
     App::saveSettings($new);
     $logged = $new;
-    unset($logged['smtp_pass']);
+    unset($logged['smtp_pass'], $logged['ha_token']);
     App::audit('settings_saved', json_encode($logged));
     App::flash('Instellingen opgeslagen');
     if ($portalChanged && $s['ica_installed'] === '1') {
@@ -880,7 +983,9 @@ route('GET', '/certs/([0-9a-f]+)', function (string $hex) {
     $u = App::user();
     $mode = $req && ($req['requester'] === $u['username'] || App::can('approver')) ? keyMode($req, $u) : '';
     $tpl = $req ? (!empty($req['template_id']) ? Templates::get((int)$req['template_id']) : Templates::bySlug((string)$req['kind'])) : null;
-    App::view('cert', ['c' => $c, 'info' => Crypto::certInfo($c['pem']), 'req' => $req, 'keyMode' => $mode, 'tpl' => $tpl]);
+    App::view('cert', ['c' => $c, 'info' => Crypto::certInfo($c['pem']), 'req' => $req, 'keyMode' => $mode, 'tpl' => $tpl,
+        'timeline' => Monitor::timeline($req ? (int)$req['id'] : null, $c['serial_hex']), 'usedAt' => Monitor::installedAt($c['serial_hex']),
+        'renewals' => $req ? Monitor::renewals((int)$req['id']) : []]);
 });
 route('GET', '/certs/([0-9a-f]+)/(pem|der|fullchain)', function (string $hex, string $fmt) {
     App::require();
@@ -1220,7 +1325,75 @@ route('GET', '/requests/(\d+)', function (string $id) {
     $s = $r['key_file'] ? KeyVault::state((string)$r['key_file']) : ['present' => false];
     App::view('request_detail', ['r' => $r, 'hasKey' => $s['present'], 'keyState' => $s, 'keyMode' => keyMode($r, App::user()),
         'tpl' => !empty($r['template_id']) ? Templates::get((int)$r['template_id']) : Templates::bySlug((string)$r['kind']),
-        'info' => $r['cert_pem'] ? Crypto::certInfo($r['cert_pem']) : null]);
+        'info' => $r['cert_pem'] ? Crypto::certInfo($r['cert_pem']) : null,
+        'timeline' => Monitor::timeline((int)$r['id'], $r['serial_hex'] ?: null), 'renewals' => Monitor::renewals((int)$r['id']),
+        'usedAt' => $r['serial_hex'] ? Monitor::installedAt((string)$r['serial_hex']) : []]);
+});
+/** Vernieuwen: nieuwe aanvraag met dezelfde namen, hetzelfde template en dezelfde geldigheid. */
+function renewKeyType(string $csr, array $t): string
+{
+    $info = Crypto::csrInfo($csr);
+    $kt = match (true) {
+        str_starts_with($info['key'], 'RSA ') => 'rsa' . (int)substr($info['key'], 4),
+        str_contains($info['key'], 'prime256v1') => 'ec256',
+        str_contains($info['key'], 'secp384r1') => 'ec384',
+        default => '',
+    };
+    return in_array($kt, $t['key_types'], true) ? $kt : $t['key_default'];
+}
+route('POST', '/requests/(\d+)/renew', function (string $id) {
+    App::checkCsrf();
+    $u = App::require();
+    $r = ownRequest((int)$id, true);
+    if ($r['status'] !== 'issued' || !$r['csr']) {
+        throw new HttpError(409, 'Alleen een uitgegeven certificaat kan worden vernieuwd.');
+    }
+    $t = (!empty($r['template_id']) ? Templates::get((int)$r['template_id']) : null) ?? Templates::bySlug((string)$r['kind'])
+        ?? throw new HttpError(409, 'Het template van deze aanvraag bestaat niet meer. Vraag een nieuw certificaat aan.');
+    $owner = App::getUser($r['requester']) ?? throw new HttpError(409, 'De aanvrager bestaat niet meer.');
+    if (!Templates::allowed($t, $owner)) {
+        throw new HttpError(403, "{$owner['username']} mag het template \"{$t['name']}\" niet (meer) gebruiken.");
+    }
+    $mode = post('mode') === 'reuse' || $t['key_source'] === 'csr' ? 'reuse' : 'new';
+    $keyFile = null;
+    if ($mode === 'reuse') {
+        $csr = $r['csr'];
+    } else {
+        if ($t['key_source'] === 'csr') {
+            throw new HttpError(400, 'Dit template accepteert alleen een eigen CSR.');
+        }
+        $key = Crypto::genKey(renewKeyType($r['csr'], $t));
+        $csr = Crypto::buildCsr($key, $r['cn'], $t['subject']['o'] !== '' ? $t['subject']['o'] : App::setting('org'), $r['sans']);
+        Templates::check($t, Crypto::csrInfo($csr), $owner, !empty($r['days']) ? (int)$r['days'] : null, true);
+        if (empty($owner['uk_pub'])) {
+            if ($owner['username'] !== $u['username']) {
+                throw new HttpError(409, "{$owner['username']} heeft nog geen persoonlijk sleutelslot. Laat {$owner['username']} zelf vernieuwen, of kies 'zelfde sleutel'.");
+            }
+            $pw = is_string($_POST['account_password'] ?? null) ? $_POST['account_password'] : '';
+            if (!password_verify($pw, $u['pwhash'])) {
+                throw new HttpError(400, 'Vul je accountwachtwoord in; daarmee wordt je persoonlijke sleutelslot gemaakt.');
+            }
+            KeyVault::ensureUserKey($u['username'], $pw);
+        }
+        openssl_pkey_export($key, $keyPem);
+        $keyFile = KeyVault::store($keyPem, $owner['username']);
+        sodium_memzero($keyPem);
+    }
+    $note = "Vernieuwing van #{$r['id']}" . ($owner['username'] !== $u['username'] ? " door {$u['username']}" : '')
+        . ($mode === 'reuse' ? ' (zelfde sleutel)' : ' (nieuwe sleutel)');
+    try {
+        $nid = Requests::create((int)$t['id'], $csr, $keyFile, $owner['username'], 'portal', $note, false, !empty($r['days']) ? (int)$r['days'] : null);
+    } catch (\Throwable $e) {
+        if ($keyFile !== null && !App::$db->query('SELECT COUNT(*) FROM requests WHERE key_file = ' . App::$db->quote($keyFile))->fetchColumn()) {
+            KeyVault::wipeFile($keyFile);
+        }
+        throw $e;
+    }
+    App::audit('request_renewed', "#{$r['id']} → #$nid ($mode)");
+    $nr = Requests::get($nid);
+    App::flash($nr['status'] === 'issued' ? "Vernieuwd: aanvraag #$nid is uitgegeven. Download het nieuwe certificaat en installeer het; het oude blijft geldig tot de verloopdatum."
+        : "Vernieuwing ingediend als aanvraag #$nid. Een goedkeurder moet hem nog goedkeuren.");
+    redirect("/requests/$nid");
 });
 route('GET', '/requests/(\d+)/(cert|fullchain)', function (string $id, string $what) {
     $r = ownRequest((int)$id);
@@ -1587,6 +1760,13 @@ route('GET', '/api/v1/me', function () {
     [$u, $t] = apiUser();
     App::json(['username' => $u['username'], 'role' => $u['role'], 'token' => $t['name'], 'auto_approve' => (bool)$t['auto_approve']]);
 });
+route('GET', '/api/v1/status', function () {
+    [$u] = apiUser();
+    if ($u['role'] !== 'admin') {
+        throw new HttpError(403, 'Alleen voor tokens van een beheerder.');
+    }
+    App::json(Monitor::status());
+});
 route('POST', '/api/v1/requests', function () {
     [$u, $t] = apiUser();
     $b = json_decode((string)file_get_contents('php://input'), true) ?: [];
@@ -1708,6 +1888,106 @@ function backup_list(): array
         return [];
     }
 }
+// ====================================================================== netwerkscan
+route('GET', '/network', function () {
+    App::require('admin');
+    $agentErr = '';
+    try {
+        $st = Network::status();
+    } catch (\Throwable $e) {
+        $st = [];
+        $agentErr = $e->getMessage();
+    }
+    $list = Network::list();
+    $f = $_GET['f'] ?? '';
+    $shown = array_values(array_filter($list, fn($e) => match ($f) {
+        'problems' => !$e['ignored'] && $e['sev'] !== 'ok', 'expiring' => !$e['ignored'] && $e['days'] !== null && $e['days'] < 30,
+        'ignored' => (bool)$e['ignored'], default => true,
+    }));
+    App::view('network', ['st' => $st, 'agentErr' => $agentErr, 'list' => $shown, 'sum' => Network::summary($list), 'f' => $f,
+        'old' => $_SESSION['network_old'] ?? []]);
+});
+route('GET', '/network/status', function () {
+    App::require('admin');
+    try {
+        App::json(Network::status());
+    } catch (\Throwable $e) {
+        App::json(['error' => $e->getMessage()], 500);
+    }
+});
+route('POST', '/network/settings', function () {
+    $u = App::require('admin');
+    App::checkCsrf();
+    unset($_SESSION['network_old']);
+    $targets = str_replace("\r", '', substr(post('scan_targets'), 0, 4000));
+    $ports = post('scan_ports');
+    $errors = [];
+    foreach (Network::targets($targets) as $t) {
+        if ($b = Network::badTarget($t)) {
+            $errors[] = $b;
+        }
+    }
+    $pl = Network::ports($ports);
+    if (!$pl) {
+        $errors[] = 'Vul minstens één poort in.';
+    } elseif (count($pl) > 64) {
+        $errors[] = 'Maximaal 64 poorten.';
+    }
+    $auto = post('scan_auto');
+    $time = post('scan_time');
+    if (!preg_match('/^([01]\d|2[0-3]):[0-5]\d$/', $time)) {
+        $errors[] = 'Tijd: gebruik uu:mm.';
+    }
+    if ($errors) {
+        foreach ($errors as $e) {
+            App::flash($e, 'err');
+        }
+        $_SESSION['network_old'] = ['scan_targets' => $targets, 'scan_ports' => $ports];
+        redirect('/network#instellingen');
+    }
+    App::saveSettings(['scan_targets' => $targets, 'scan_ports' => implode(', ', $pl),
+        'scan_auto' => isset(Network::AUTO[$auto]) ? $auto : '', 'scan_time' => $time]);
+    App::audit('network_settings', json_encode(['targets' => $targets, 'ports' => $pl, 'auto' => $auto, 'time' => $time]));
+    if (($_POST['go'] ?? '') === 'scan') {
+        try {
+            Network::start($u['username']);
+            App::flash('Instellingen opgeslagen. De scan is gestart.');
+        } catch (HttpError $e) {
+            App::flash($e->getMessage(), 'err');
+        }
+    } else {
+        App::flash('Instellingen opgeslagen.');
+    }
+    redirect('/network');
+});
+route('POST', '/network/scan', function () {
+    $u = App::require('admin');
+    App::checkCsrf();
+    try {
+        Network::start($u['username']);
+        App::flash('De scan is gestart.');
+    } catch (HttpError $e) {
+        App::flash($e->getMessage(), 'err');
+    }
+    redirect('/network');
+});
+route('POST', '/network/(\d+)/(ignore|unignore|delete)', function (string $id, string $act) {
+    App::require('admin');
+    App::checkCsrf();
+    $row = App::$db->prepare('SELECT host, port FROM endpoints WHERE id = ?');
+    $row->execute([(int)$id]);
+    $e = $row->fetch() ?: throw new HttpError(404, 'Niet gevonden');
+    if ($act === 'delete') {
+        App::$db->prepare('DELETE FROM endpoints WHERE id = ?')->execute([(int)$id]);
+        App::flash("{$e['host']}:{$e['port']} verwijderd uit de lijst. Bij een volgende scan komt hij terug als hij nog bestaat.");
+    } else {
+        App::$db->prepare('UPDATE endpoints SET ignored = ? WHERE id = ?')->execute([$act === 'ignore' ? 1 : 0, (int)$id]);
+        App::flash($act === 'ignore' ? "{$e['host']}:{$e['port']} wordt genegeerd (geen meldingen)." : "{$e['host']}:{$e['port']} wordt weer gevolgd.");
+    }
+    App::audit('network_' . $act, "{$e['host']}:{$e['port']}");
+    redirect('/network' . (isset($_POST['f']) ? '?f=' . urlencode(post('f')) : ''));
+});
+
 route('GET', '/backup', function () {
     App::require('admin');
     try {
@@ -1911,10 +2191,10 @@ try {
     header('Referrer-Policy: same-origin');
     header("Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:");
     // Poort 80: alleen publieke CA-bestanden
-    if (empty($_SERVER['HTTPS']) && !preg_match('#^/(ca|crl)/|^/healthz$#', $path) && getenv('RZPKI_FORCE_HTTPS') !== '0') {
+    if (empty($_SERVER['HTTPS']) && !preg_match('#^/(ca|crl)(/|$)|^/healthz$#', $path) && getenv('RZPKI_FORCE_HTTPS') !== '0') {
         redirect('https://' . preg_replace('/:\d+$/', '', $_SERVER['HTTP_HOST'] ?? App::setting('fqdn')) . ($_SERVER['REQUEST_URI'] ?? '/'));
     }
-    if (!$isApi && App::userCount() === 0 && $path !== '/setup' && $path !== '/healthz' && !preg_match('#^/(ca|crl)/#', $path)) {
+    if (!$isApi && App::userCount() === 0 && $path !== '/setup' && $path !== '/healthz' && !preg_match('#^/(ca|crl)(/|$)#', $path)) {
         redirect('/setup');
     }
     foreach ($routes as [$m, $re, $h]) {

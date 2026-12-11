@@ -20,9 +20,15 @@ final class App
         'smtp_host' => '', 'smtp_port' => '587', 'smtp_security' => 'starttls', 'smtp_user' => '', 'smtp_pass' => '',
         'smtp_from' => '', 'smtp_from_name' => '', 'smtp_verify' => '1',
         'notify_access' => '1', 'notify_requests' => '1', 'notify_decisions' => '1', 'notify_system' => '1',
+        'notify_expiry' => '1', 'notify_network' => '1', 'notify_weekly' => '1',
+        // Home Assistant
+        'ha_enabled' => '0', 'ha_url' => '', 'ha_token' => '', 'ha_verify' => '1', 'ha_last_ok' => '0', 'ha_last_error' => '', 'ha_last_error_at' => '0',
         'update_auto' => '0', 'update_time' => '03:30', 'update_mailed' => '', 'ops_mailed' => '',
         'backup_auto' => '0', 'backup_time' => '02:15', 'backup_type' => 'full', 'backup_freq' => 'daily', 'backup_weekday' => '7',
         'backup_keep' => '7', 'backup_keep_local' => '3', 'backup_target' => '{}', 'backup_fp' => '',
+        // netwerkscan
+        'scan_targets' => '', 'scan_ports' => Network::DEFAULT_PORTS, 'scan_auto' => '', 'scan_time' => '04:10',
+        'scan_started' => '0', 'scan_mailed' => '', 'scan_mailed_at' => '0', 'scan_running_id' => '', 'scan_imported' => '', 'scan_last' => '0',
         // status (niet via instellingen-formulier)
         'root_installed' => '0', 'root_pem' => '', 'ica_installed' => '0', 'ica_pem' => '',
         // root vervangen (passphrase kwijt): generatie, vorige root/intermediate tijdens de overgang, voortgang
@@ -79,6 +85,8 @@ final class App
         foreach ($stmts as $s) {
             self::$db->exec($s);
         }
+        Network::migrate($ai, $text);
+        Monitor::migrate($ai, $text);
         // kolommen toegevoegd in latere versies
         foreach (['requests' => ['key_downloaded_at INT', 'template_id INT', 'days INT'],
                   'users' => ['totp_secret VARCHAR(255)', 'totp_last BIGINT', 'wa_handle VARCHAR(64)', 'uk_pub VARCHAR(64)', 'uk_sec TEXT']] as $tbl => $cols) {

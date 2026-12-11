@@ -210,3 +210,12 @@ ol.codes{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 24px
 button.linkish{background:none;border:0;padding:0;color:var(--brand);cursor:pointer;font:inherit;text-decoration:underline}
 details>summary.btn{list-style:none;display:inline-block;cursor:pointer}details>summary.btn::-webkit-details-marker{display:none}
 #ops-live pre.logs{max-height:40vh}
+/* netwerkscan */
+table.net td{vertical-align:top}.nowrap{white-space:nowrap}
+ol.chain{margin:6px 0 0;padding-left:18px}ol.chain li{margin-bottom:6px}
+ol.timeline{list-style:none;padding:0;margin:0;border-left:2px solid var(--line)}ol.timeline li{padding:4px 0 8px 14px;position:relative}
+ol.timeline li::before{content:"";position:absolute;left:-6px;top:10px;width:10px;height:10px;border-radius:50%;background:var(--brand)}
+details.deploy select{max-width:340px;margin:8px 0}
+.login-col.wide{width:min(760px,100%)}
+.trust-top{display:flex;gap:18px;align-items:center;flex-wrap:wrap;margin:10px 0}.trust-qr{text-align:center}.trust-qr svg{display:block;border-radius:8px}
+.trust-top dl{flex:1 1 260px;margin:0}

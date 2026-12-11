@@ -161,3 +161,124 @@ function ops_history(array $ops, array $only, string $base): void
 <?php endforeach; ?>
 </table></div></div>
 <?php }
+
+/** Tijdlijn van een aanvraag/certificaat uit de auditlog. */
+function timeline_box(array $events): void
+{
+    if (!$events) {
+        return;
+    }
+    echo '<div class="card"><h2>Tijdlijn</h2><ol class="timeline">';
+    foreach ($events as $ev) {
+        echo '<li><span class="small mute">' . e(fmt_ts((int)$ev['ts'])) . '</span> <strong>' . e($ev['label']) . '</strong>'
+            . ($ev['username'] !== '' ? ' <span class="small">door ' . e($ev['username']) . '</span>' : '')
+            . ($ev['extra'] !== '' ? '<div class="small mute">' . e($ev['extra']) . '</div>' : '') . '</li>';
+    }
+    echo '</ol></div>';
+}
+
+/** Vernieuwen met één klik (zelfde namen, template en geldigheid). */
+function renew_box(array $r, ?array $tpl, array $user, array $renewals = []): void
+{
+    $canNew = !$tpl || $tpl['key_source'] !== 'csr';
+    echo '<div class="card" id="vernieuwen"><h2>Vernieuwen</h2>';
+    if ($renewals) {
+        echo '<p class="small">Al vernieuwd: ';
+        echo implode(', ', array_map(fn($x) => '<a href="/requests/' . (int)$x['id'] . '">#' . (int)$x['id'] . '</a> ' . status_pill($x['status']), $renewals));
+        echo '</p>';
+    }
+    echo '<p class="mute">Vraagt een nieuw certificaat aan met dezelfde namen, hetzelfde template en dezelfde geldigheid. Moet dit template worden goedgekeurd, dan gaat de vernieuwing ook langs een goedkeurder. Het oude certificaat blijft geldig tot de verloopdatum.</p>';
+    $confirm = $renewals ? ' data-confirm="' . e('Deze aanvraag is al vernieuwd (#' . (int)end($renewals)['id'] . '). Toch nog een keer vernieuwen?') . '"' : '';
+    echo '<form method="post" action="/requests/' . (int)$r['id'] . '/renew"' . $confirm . '>' . csrf_field();
+    if ($canNew) {
+        echo '<label class="check"><input type="radio" name="mode" value="new" checked> Nieuwe sleutel laten maken (aanbevolen)</label>';
+    }
+    echo '<label class="check"><input type="radio" name="mode" value="reuse"' . ($canNew ? '' : ' checked') . '> Zelfde sleutel houden (de bestaande CSR opnieuw laten tekenen)</label>';
+    if ($canNew && empty($user['uk_pub']) && $r['requester'] === $user['username']) {
+        echo '<div><label>Accountwachtwoord</label><input type="password" name="account_password" autocomplete="current-password"><div class="hint">Alleen nodig bij een nieuwe sleutel: daarmee wordt je persoonlijke sleutelslot gemaakt.</div></div>';
+    }
+    echo '<div class="actions"><button class="primary">Vernieuwen</button></div></form></div>';
+}
+
+/** Installatiehulp: per apparaat de stappen, met de bestandsnamen uit de download. */
+function deploy_help(string $name, string $fqdn): void
+{
+    $n = e($name);
+    $f = fn(string $ext) => '<code>' . $n . $ext . '</code>';
+    $fc = $f('.fullchain.pem');
+    $key = $f('.key.pem');
+    $crt = $f('.crt.pem');
+    $root = 'https://' . e($fqdn) . '/ca/root.pem';
+    $p = [
+        'pve' => ['Proxmox VE', "<ol><li>Download {$fc} en {$key} (PEM, met intermediate).</li>
+            <li>Web: <em>Datacenter → node → Systeem → Certificaten → Eigen certificaat uploaden</em>. Plak de sleutel en de volledige keten.</li>
+            <li>Of op de node zelf:</li></ol><pre>pvenode cert set {$n}.fullchain.pem {$n}.key.pem --force 1 --restart 1</pre>
+            <p class=\"small mute\">Liever automatisch? Gebruik ACME (zie ACME &amp; CLI); vergeet dan niet <code>pvenode config set --acme domains=…</code>.</p>"],
+        'pbs' => ['Proxmox Backup Server', "<ol><li>Web: <em>Configuratie → Certificaten → Eigen certificaat uploaden</em>, met {$key} en {$fc}.</li>
+            <li>Of via SSH:</li></ol><pre>cp {$n}.fullchain.pem /etc/proxmox-backup/proxy.pem
+cp {$n}.key.pem /etc/proxmox-backup/proxy.key
+chown root:backup /etc/proxmox-backup/proxy.*; chmod 640 /etc/proxmox-backup/proxy.*
+systemctl reload proxmox-backup-proxy</pre>"],
+        'truenas' => ['TrueNAS', "<ol><li><em>Credentials → Certificates → Certificates → Add</em>, type <em>Import Certificate</em>.</li>
+            <li>Plak bij <em>Certificate</em> de inhoud van {$fc} en bij <em>Private Key</em> die van {$key}.</li>
+            <li><em>System → General Settings → GUI → Settings</em>: kies het certificaat bij <em>GUI SSL Certificate</em> en sla op (de webinterface herstart).</li></ol>"],
+        'adguard' => ['AdGuard Home', "<ol><li><em>Instellingen → Versleutelingsinstellingen</em>: zet versleuteling aan, vul de servernaam in ({$n}).</li>
+            <li>Plak bij <em>Certificaten</em> de inhoud van {$fc} en bij <em>Privésleutel</em> die van {$key} (of geef de paden op).</li>
+            <li>Meldt AdGuard \"Certificaatketen is ongeldig\"? Dan vertrouwt de host of container de root nog niet:</li></ol>
+            <pre># Rocky/RHEL-host
+curl -fsSL {$root} -o /etc/pki/ca-trust/source/anchors/rzpki-root.pem &amp;&amp; update-ca-trust
+# Debian/Ubuntu-host
+curl -fsSL {$root} -o /usr/local/share/ca-certificates/rzpki-root.crt &amp;&amp; update-ca-certificates
+# Podman/Docker-container: koppel de root erin, bijv. -v /opt/adguard/ca/rzpki-root.pem:/etc/ssl/certs/rzpki-root.pem:ro,Z</pre>"],
+        'unifios' => ['UniFi OS (UDM, UCG, Cloud Key)', "<p>Er is geen uploadknop; via SSH (instellingen → Console → SSH aan):</p>
+            <pre>scp {$n}.fullchain.pem root@CONSOLE:/data/unifi-core/config/unifi-core.crt
+scp {$n}.key.pem       root@CONSOLE:/data/unifi-core/config/unifi-core.key
+ssh root@CONSOLE systemctl restart unifi-core</pre><p class=\"small mute\">Een firmware-update kan dit terugzetten; controleer het na een update (de netwerkscan ziet het).</p>"],
+        'unifi' => ['UniFi Network (zelf gehost)', "<pre>openssl pkcs12 -export -in {$n}.fullchain.pem -inkey {$n}.key.pem -name unifi -out unifi.p12 -password pass:aircontrolenterprise
+KS=/usr/lib/unifi/data/keystore     # Docker: /config/data/keystore
+cp \$KS \$KS.bak
+keytool -delete -alias unifi -keystore \$KS -storepass aircontrolenterprise
+keytool -importkeystore -srckeystore unifi.p12 -srcstoretype PKCS12 -srcstorepass aircontrolenterprise \\
+  -destkeystore \$KS -deststorepass aircontrolenterprise -destkeypass aircontrolenterprise -alias unifi -noprompt
+systemctl restart unifi   # of: herstart de container</pre>"],
+        'sab' => ['SABnzbd', "<ol><li>Download met <em>PEM samenvoegen</em> uit, dan krijg je losse bestanden. Zet {$crt}, {$key} en <code>intermediate-ca.pem</code> in de map van SABnzbd (bijv. <code>/config</code> in de container).</li>
+            <li><em>Config → General → Security</em>: <em>Enable HTTPS</em> aan, kies een aparte <em>HTTPS Port</em> (bijv. 9090) zodat http op 8080 blijft werken.</li>
+            <li><em>HTTPS Certificate</em> = {$crt}, <em>HTTPS Key</em> = {$key}, <em>HTTPS Chain Certificates</em> = <code>intermediate-ca.pem</code>. Opslaan en herstarten.</li></ol>"],
+        'ha' => ['Home Assistant', "<ol><li>Zet {$fc} en {$key} in <code>/ssl/</code> (bijv. met de Samba- of File editor-add-on).</li>
+            <li>In <code>configuration.yaml</code>:</li></ol><pre>http:
+  ssl_certificate: /ssl/{$n}.fullchain.pem
+  ssl_key: /ssl/{$n}.key.pem</pre><p>Daarna Home Assistant herstarten. Gebruik je de NGINX-add-on, vul daar dezelfde bestandsnamen in.</p>"],
+        'synology' => ['Synology DSM', "<ol><li><em>Configuratiescherm → Beveiliging → Certificaat → Toevoegen → Importeren</em>.</li>
+            <li>Download met <em>PEM samenvoegen</em> uit. Privésleutel = {$key}, Certificaat = {$crt}, Tussencertificaat = <code>intermediate-ca.pem</code>.</li>
+            <li><em>Instellingen</em> (zelfde scherm): koppel het certificaat aan DSM en de andere diensten.</li></ol>"],
+        'npm' => ['Nginx Proxy Manager', "<ol><li><em>SSL Certificates → Add SSL Certificate → Custom</em>.</li>
+            <li>Download met <em>PEM samenvoegen</em> uit. Certificate Key = {$key}, Certificate = {$crt}, Intermediate Certificate = <code>intermediate-ca.pem</code>.</li>
+            <li>Kies het certificaat bij de proxy host (tab SSL).</li></ol>"],
+        'linux' => ['Linux (nginx, Apache)', "<pre># nginx
+ssl_certificate     /etc/ssl/{$n}.fullchain.pem;
+ssl_certificate_key /etc/ssl/private/{$n}.key.pem;
+# Apache 2.4.8+
+SSLCertificateFile    /etc/ssl/{$n}.fullchain.pem
+SSLCertificateKeyFile /etc/ssl/private/{$n}.key.pem
+
+chmod 600 /etc/ssl/private/{$n}.key.pem
+nginx -t &amp;&amp; systemctl reload nginx    # of: apachectl configtest &amp;&amp; systemctl reload httpd</pre>
+            <p class=\"small mute\">Automatisch vernieuwen? Gebruik de rzpki-CLI of een ACME-client (zie ACME &amp; CLI).</p>"],
+        'windows' => ['Windows (IIS, RDP)', "<p>Download de PFX (met intermediate) en importeer in een PowerShell als administrator:</p>
+            <pre>\$c = Import-PfxCertificate -FilePath .\\{$n}.pfx -CertStoreLocation Cert:\\LocalMachine\\My -Password (Read-Host -AsSecureString \"PFX-wachtwoord\")
+# IIS: Site → Bindingen → https → kies het certificaat
+# RDP:
+wmic /namespace:\\\\root\\cimv2\\TerminalServices PATH Win32_TSGeneralSetting Set SSLCertificateSHA1Hash=\"\$(\$c.Thumbprint)\"</pre>"],
+    ];
+    echo '<details class="card deploy" id="installeren"><summary>Installatiehulp: hoe zet ik dit certificaat op mijn apparaat?</summary>';
+    echo '<p class="mute">Kies je apparaat. De bestandsnamen komen overeen met de download hierboven. Controleer het resultaat daarna op de pagina Netwerk.</p>';
+    echo '<select data-deploy><option value="">Kies een apparaat…</option>';
+    foreach ($p as $k => [$label]) {
+        echo '<option value="' . $k . '">' . e($label) . '</option>';
+    }
+    echo '</select>';
+    foreach ($p as $k => [$label, $html]) {
+        echo '<div data-deploy-panel="' . $k . '" hidden><h3>' . e($label) . '</h3>' . $html . '</div>';
+    }
+    echo '</details>';
+}

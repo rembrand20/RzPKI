@@ -29,7 +29,8 @@
 <?php if ($r['status'] === 'issued' && $info): ?>
 <div class="card"><h2>Certificaat</h2>
   <dl class="small"><dt>Serial</dt><dd class="mono"><a href="/certs/<?= e($info['serial_hex']) ?>"><?= e($info['serial_hex']) ?></a></dd>
-  <dt>Geldig tot</dt><dd><?= fmt_ts($info['not_after']) ?></dd><dt>Gebruik</dt><dd><?= e($info['eku']) ?></dd></dl>
+  <dt>Geldig tot</dt><dd><?= fmt_ts($info['not_after']) ?><?php $dl = days_left($info['not_after']); if ($dl !== null && $dl < 30): ?> <span class="pill <?= $dl < 7 ? 'p-err' : 'p-warn' ?>"><?= $dl < 0 ? 'verlopen' : $dl . ' d' ?></span> <a href="#vernieuwen">vernieuwen →</a><?php endif; ?></dd><dt>Gebruik</dt><dd><?= e($info['eku']) ?></dd>
+  <?php if ($usedAt): ?><dt>In gebruik op</dt><dd><?= e(implode(', ', $usedAt)) ?> <span class="small mute">(netwerkscan)</span></dd><?php endif; ?></dl>
   <h3>Downloaden</h3>
   <form method="post" action="/requests/<?= (int)$r['id'] ?>/download" enctype="multipart/form-data"><?= csrf_field() ?>
     <?php download_panel('request', Bundle::safeName($r['cn']), $keyMode, $r['cn'] . ' · geldig tot ' . fmt_ts($info['not_after'], false), $tpl); ?>
@@ -60,3 +61,8 @@ Set-AuthenticodeSignature -FilePath .\script.ps1 -Certificate $cert -TimestampSe
   <?php endif; ?>
 </div>
 <?php endif; ?>
+<?php if ($r['status'] === 'issued' && $info): ?>
+<?php deploy_help(Bundle::safeName($r['cn']), $s['fqdn']); ?>
+<?php if ($r['requester'] === $user['username'] || $user['role'] === 'admin') renew_box($r, $tpl, $user, $renewals); ?>
+<?php endif; ?>
+<?php timeline_box($timeline); ?>
