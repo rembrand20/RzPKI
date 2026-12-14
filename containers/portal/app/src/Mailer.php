@@ -34,6 +34,7 @@ final class Mailer
     /** Stuurt een melding als die soort aan staat. Fouten komen in de auditlog, nooit bij de gebruiker. */
     public static function notify(string $kind, array $to, string $subject, string $body): void
     {
+        Pushover::notify($kind, $subject, $body);
         if (!self::configured() || App::setting($kind) !== '1') {
             return;
         }

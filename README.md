@@ -72,6 +72,16 @@ Bijwerken gaat daarna via **Beheer → Updates** in het portal (zie [Updates](#u
 - Een **nieuwe root** krijgt altijd een nieuwe sleutel.
 - De root-**passphrase** blijft daarnaast gewoon bestaan: twee losse factoren.
 
+### Passphrase opsplitsen (Shamir)
+
+**PKI-beheer → Root CA → Passphrase opsplitsen**. De root-passphrase wordt verdeeld in delen: 2 van 3 (aanbevolen), 2 van 4, 3 van 4 of 3 van 5. Met het benodigde aantal delen krijg je de passphrase terug; met minder delen weet je er niets over (Shamir's secret sharing over GF(256)).
+
+- Een deel ziet eruit als `RZPKI-SSS1-<set>-<k>-<nummer>-<data>-<controle>`. De controlecode vangt typefouten op. Delen van verschillende verdelingen worden niet gemengd.
+- De delen worden één keer getoond (kopiëren of printen, elk deel op een eigen pagina). Het portal slaat de passphrase en de delen nergens op, ook niet in de sessie.
+- Bij elke root-actie (CRL vernieuwen, intermediate installeren of uitrollen) kun je onder het passphrase-veld **Passphrase opgesplitst? Plak de delen** kiezen.
+- Met **Delen controleren** test je of delen geldig zijn en, als je wilt, of ze dezelfde passphrase opleveren.
+- Het portal kan niet zelf controleren of de passphrase klopt. Doe daarom na het maken een root-actie met de delen, bijv. Root-CRL vernieuwen.
+
 ### Root vervangen (passphrase kwijt)
 
 De passphrase kan niet worden teruggezet: zonder passphrase kan niemand de root-sleutel nog gebruiken, ook niet met de vault-sleutel. De intermediate blijft wel gewoon werken. Wat je verliest, is het vernieuwen van de root-CRL (standaard 180 dagen geldig) en het tekenen van een nieuwe intermediate.
@@ -93,9 +103,46 @@ Wat je zelf doet:
 - **Zet de nieuwe root op al je apparaten**, naast de oude: `/ca/root.crt` is nu de nieuwe root, de vorige staat op `/ca/root-vorige.crt`.
 - Servers die zelf een keten meesturen, krijgen de nieuwe keten bij de volgende verlenging (ACME vanzelf). Downloads van bestaande certificaten bevatten al de nieuwe keten.
 - De CRL van de oude root blijft op `/crl/root.crl` staan tot hij verloopt; de nieuwe root publiceert op `/crl/root-g2.crl`. Zorg dat apparaten de nieuwe root hebben voordat die oude CRL verloopt (de PKI-pagina toont de datum).
+- Extra intermediates (zie hieronder) worden ook opnieuw getekend door de nieuwe root, met dezelfde sleutel en beperkingen.
+- De CLI (`rzpki deploy run`, `rzpki fetch`) haalt de nieuwe root zelf op en blijft de vorige ook vertrouwen; je hoeft niets opnieuw te configureren.
 - Tijdens de overgang stuurt het portal beide intermediate-certificaten mee, zodat apparaten met alleen de oude root het nog vertrouwen. Staat de nieuwe root overal, kies dan **Overgang afronden**.
 
 Gaat er onderweg iets mis, dan kun je het opnieuw starten; stappen die al gedaan zijn, worden overgeslagen. Lukt het herstarten van step-ca niet, dan worden de oude certificaten teruggezet.
+
+## Meerdere intermediates (per domein of netwerk)
+
+Naast de standaard-intermediate kun je extra intermediates uitrollen: **PKI-beheer → Intermediates → Intermediate uitrollen**.
+In de pop-up vul je in:
+
+- naam (CN), korte naam (bijv. `lab`), sleuteltype en geldigheid (nooit langer dan de root);
+- **name constraints**: toegestane domeinen (inclusief subdomeinen), toegestane netwerken (CIDR) en uitgesloten domeinen;
+- de ACME-hostnaam (standaard `ca-<korte naam>.<eerste domein>`, bijv. `ca-lab.lab.thuis.lan`);
+- de root-passphrase en het root-sleutelbestand. De offline root gaat even aan om te tekenen en daarna weer uit.
+
+Wat er gebeurt:
+
+- Elk intermediate draait als eigen step-ca: container `rzpki-ca-<korte naam>`, database `stepca_<korte naam>` en een eigen poort (9001-9020).
+- Het intermediate krijgt name constraints (critical). Het tekent alleen namen binnen zijn domeinen en netwerken; daarbuiten weigeren browsers en OpenSSL het certificaat, ook als de sleutel uitlekt. Geef je alleen domeinen op, dan mag het intermediate geen IP-adressen tekenen.
+- step-ca maakt zijn eigen TLS-certificaat met hetzelfde intermediate. Daarom moet de ACME-hostnaam binnen de domeinen vallen. Zet die naam in je DNS op het IP van de PKI-server.
+- Openbaar: `/ca/intermediate-<korte naam>.crt` (en `.pem`) en de CRL `/crl/ica-<korte naam>.crl`. Certificaten krijgen deze adressen als AIA en CRL.
+
+Gebruik:
+
+- In een template kies je bij **Intermediate** welk intermediate tekent. Aanvragen met namen buiten zijn beperkingen worden meteen geweigerd, met de reden erbij.
+- ACME: `https://ca-lab.lab.thuis.lan:9001/acme/acme/directory` (de PKI-pagina toont het juiste adres).
+- Intrekken, downloads (fullchain, PFX) en de certificatenlijst werken voor alle intermediates. Het juiste intermediate wordt automatisch gekozen.
+- Vervang je de root, dan worden ook de extra intermediates opnieuw getekend (zelfde sleutel en beperkingen).
+- Backups nemen de extra databases, volumes en containers mee.
+
+Al geïnstalleerd vóór deze versie? Open dan de poorten in de firewall:
+
+```bash
+sudo firewall-cmd --permanent --add-port=9001-9020/tcp
+```
+
+```bash
+sudo firewall-cmd --reload
+```
 
 ## Sleutelkluis: privésleutels uit het portal
 
@@ -226,6 +273,32 @@ Wat een run doet:
 - **Controleren**: TLS-verbinding met de CN als SNI op de gepubliceerde poort. Het geserveerde serienummer moet het nieuwe zijn en de keten moet kloppen. Serveert de app nog het oude certificaat, dan herstart hij één keer. Stuurt de app de intermediate niet mee, dan is de status *waarschuwing*.
 - **Melden** aan het portal: **Installaties** toont per app de status, en het certificaat en de aanvraag tonen waar ze geïnstalleerd zijn. Een mislukte installatie, of een installatie die zich 3 dagen niet meldt (timer staat stil), komt op het dashboard en in Home Assistant.
 
+### SSH-certificaten
+
+Menu **SSH**. Een beheerder zet eerst de SSH-CA aan. step-ca maakt dan twee SSH-sleutels in de intermediate-container: één voor gebruikers en één voor hosts. Die sleutels gaan mee in de backup.
+
+- **Gebruikerscertificaat**: plak je publieke sleutel, of gebruik `rzpki ssh login`. Je krijgt een certificaat dat standaard 16 uur geldig is, voor je eigen gebruikersnaam als principal. Beheerders mogen andere principals opgeven (bijv. `root`). Geen `authorized_keys` meer nodig.
+- **Hostcertificaat** (alleen beheerders): `sudo rzpki ssh host --install` op de server. Dit maakt het certificaat en zet `HostCertificate` en `TrustedUserCAKeys` in `/etc/ssh/sshd_config.d/50-rzpki.conf`. Daarna controleert het met `sshd -t` en herlaadt sshd.
+- **Clients**: `rzpki ssh trust` zet `@cert-authority *.thuis.lan …` in `known_hosts`. Geen "fingerprint ja/nee"-vraag meer.
+- Publiek: `/ssh/user_ca.pub` en `/ssh/host_ca.pub`.
+- API: `POST /api/v1/ssh/user` (`public_key`, optioneel `hours`, `principals`), `POST /api/v1/ssh/host` (`public_key`, `hostnames`, `days`) en `GET /api/v1/ssh`.
+- Geldigheid (standaard en maximum) stel je in onderaan de SSH-pagina.
+- SSH-certificaten zijn niet via een CRL in te trekken. Houd gebruikerscertificaten daarom kort geldig.
+
+Server handmatig instellen:
+
+```bash
+curl -fsSL https://pki.thuis.lan/ssh/user_ca.pub -o /etc/ssh/rzpki_user_ca.pub
+```
+
+```bash
+echo 'TrustedUserCAKeys /etc/ssh/rzpki_user_ca.pub' > /etc/ssh/sshd_config.d/50-rzpki.conf
+```
+
+```bash
+systemctl reload sshd
+```
+
 ### Code signing (PowerShell)
 
 Je vraagt dit aan met het template *Code signing* (portal of CLI). Daarna:
@@ -262,6 +335,16 @@ Onder **Instellingen → Mail** vul je een SMTP-server in (STARTTLS, TLS of zond
 - certificaten die bijna verlopen (naar de aanvrager én de beheerders), zie hieronder;
 - problemen die de netwerkscan vindt (alleen als er iets veranderd is);
 - een weekoverzicht op maandagochtend.
+
+## Pushover (pushmeldingen)
+
+Onder **Instellingen → Pushover** vul je het API-token van een Pushover-applicatie en je gebruikers- (of groeps)sleutel in, optioneel één apparaat. Beide staan versleuteld in de database. Met **Testmelding sturen** probeer je het uit, ook vóór het opslaan.
+
+- Per soort melding zet je Pushover aan of uit, los van de mail. Pushover werkt ook als er geen mailserver is ingesteld.
+- Standaard aan: aanvragen die wachten, toegangsverzoeken, systeem (hoge prioriteit: update/backup mislukt), verloop en netwerkproblemen. Standaard uit: weekoverzicht en besluiten (die gaan naar de aanvrager).
+- De link uit de melding wordt een knop in de Pushover-app.
+- Lukt versturen niet, dan staat de fout in het auditlog en onder de instellingen.
+- Het portal heeft uitgaand verkeer naar `api.pushover.net` (443) nodig.
 
 ## Verlopen voorkomen
 

@@ -20,6 +20,10 @@ require __DIR__ . '/../src/Network.php';
 require __DIR__ . '/../src/Monitor.php';
 require __DIR__ . '/../src/Preview.php';
 require __DIR__ . '/../src/Deployments.php';
+require __DIR__ . '/../src/Cas.php';
+require __DIR__ . '/../src/Pushover.php';
+require __DIR__ . '/../src/Ssh.php';
+require __DIR__ . '/../src/Shamir.php';
 require __DIR__ . '/../views/_ui.php';
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
@@ -129,13 +133,22 @@ XML;
     header('Cache-Control: public, max-age=3600');
     App::download($xml, Bundle::safeName($r['cn']) . '.mobileconfig', 'application/x-apple-aspen-config');
 });
-route('GET', '/crl/ica\.crl', function () {
-    $c = Pki::icaCrl();
+route('GET', '/crl/ica(?:-([a-z][a-z0-9]{1,15}))?\.crl', function (string $slug = '') {
+    $c = Pki::icaCrl($slug);
     if ($c === null) {
         throw new HttpError(404, 'CRL niet beschikbaar');
     }
     header('Cache-Control: public, max-age=3600');
-    App::download($c, 'ica.crl', 'application/pkix-crl');
+    App::download($c, $slug === '' ? 'ica.crl' : "ica-$slug.crl", 'application/pkix-crl');
+});
+// certificaten van de extra intermediates
+route('GET', '/ca/intermediate-([a-z][a-z0-9]{1,15})\.(crt|pem)', function (string $slug, string $ext) {
+    $c = Pki::publicFile("intermediate-$slug." . ($ext === 'crt' ? 'crt' : 'crt.pem'));
+    if ($c === null) {
+        throw new HttpError(404, 'Onbekend intermediate');
+    }
+    header('Cache-Control: public, max-age=3600');
+    App::download($c, "intermediate-$slug.$ext", $ext === 'crt' ? 'application/pkix-cert' : 'application/x-pem-file');
 });
 route('GET', '/healthz', fn() => App::json(['ok' => (int)App::$db->query('SELECT 1')->fetchColumn() === 1]));
 
@@ -491,9 +504,34 @@ route('GET', '/settings', function () {
     unset($_SESSION['settings_old']);
     $mt = $_SESSION['mail_test'] ?? null;
     $ht = $_SESSION['ha_test'] ?? null;
-    unset($_SESSION['mail_test'], $_SESSION['ha_test']);
+    $pt = $_SESSION['push_test'] ?? null;
+    unset($_SESSION['mail_test'], $_SESSION['ha_test'], $_SESSION['push_test']);
     $ml = App::$db->query("SELECT ts, username, action, detail FROM audit WHERE action IN ('mail_sent', 'mail_failed', 'mail_test') ORDER BY id DESC LIMIT 15")->fetchAll();
-    App::view('settings', ['fields' => SETTING_FIELDS, 'old' => $old, 'mailTest' => $mt, 'mailLog' => $ml, 'haTest' => $ht]);
+    App::view('settings', ['fields' => SETTING_FIELDS, 'old' => $old, 'mailTest' => $mt, 'mailLog' => $ml, 'haTest' => $ht, 'pushTest' => $pt]);
+});
+// Pushover testen met de waarden uit het formulier (leeg = opgeslagen waarde), zonder iets op te slaan.
+route('POST', '/settings/pushtest', function () {
+    $me = App::require('admin');
+    App::checkCsrf();
+    $saved = Pushover::config();
+    $c = ['token' => trim((string)($_POST['po_token'] ?? '')) ?: $saved['token'], 'user' => trim((string)($_POST['po_user'] ?? '')) ?: $saved['user'],
+        'device' => post('po_device')];
+    $res = ['ok' => false, 'error' => '', 'at' => time()];
+    try {
+        if ($c['device'] !== '' && !preg_match('/^[A-Za-z0-9_,-]{1,100}$/', $c['device'])) {
+            throw new \RuntimeException('Apparaatnaam: alleen letters, cijfers, - en _.');
+        }
+        $id = Pushover::send($c, 'Testmelding', "Hallo {$me['username']}, dit is een testmelding. Komt hij binnen, dan werkt Pushover.\n"
+            . Mailer::link('/settings#pushover'));
+        $res['ok'] = true;
+        App::audit('push_test', "OK ($id)");
+    } catch (\Throwable $e) {
+        $res['error'] = $e->getMessage();
+        App::audit('push_test', 'MISLUKT: ' . $res['error']);
+    }
+    $_SESSION['push_test'] = $res;
+    $_SESSION['settings_old'] = ['po_device' => $c['device']];
+    redirect('/settings#pushover');
 });
 // Home Assistant testen met de waarden uit het formulier, zonder iets op te slaan.
 route('POST', '/settings/hatest', function () {
@@ -649,6 +687,28 @@ route('POST', '/settings', function () {
             $new[$k] = isset($_POST[$k]) ? '1' : '0';
         }
     }
+    if (array_key_exists('po_user', $_POST)) {
+        foreach (['po_token' => 'API-token', 'po_user' => 'Gebruikerssleutel'] as $k => $l) {
+            $v = trim((string)($_POST[$k] ?? ''));
+            if (isset($_POST[$k . '_clear'])) {
+                $new[$k] = '';
+            } elseif ($v !== '') {
+                if (!preg_match(Pushover::KEY_RE, $v)) {
+                    $errors[] = "Pushover: $l is 30 letters en cijfers.";
+                } else {
+                    $new[$k] = App::seal($v);
+                }
+            }
+        }
+        $dev = post('po_device');
+        if ($dev !== '' && !preg_match('/^[A-Za-z0-9_,-]{1,100}$/', $dev)) {
+            $errors[] = 'Pushover: apparaatnaam alleen letters, cijfers, - en _ (meerdere met komma).';
+        }
+        $new['po_device'] = $dev;
+        foreach (Pushover::KINDS as $k => $_) {
+            $new['po_' . $k] = isset($_POST['po_' . $k]) ? '1' : '0';
+        }
+    }
     if (array_key_exists('ha_url', $_POST)) {
         $url = rtrim(post('ha_url'), '/');
         if ($url !== '' && !preg_match('#^https?://[A-Za-z0-9.\[\]:_-]{1,255}(/[A-Za-z0-9._~/-]*)?$#', $url)) {
@@ -673,7 +733,7 @@ route('POST', '/settings', function () {
         }
         App::flash('Er is niets opgeslagen. Je invoer staat nog in het formulier; pas de fout aan en sla opnieuw op.', 'err');
         $old = [];
-        foreach (array_merge(array_keys(SETTING_FIELDS), ['smtp_host', 'smtp_port', 'smtp_security', 'smtp_user', 'smtp_from', 'smtp_from_name', 'ha_url']) as $k) {
+        foreach (array_merge(array_keys(SETTING_FIELDS), ['smtp_host', 'smtp_port', 'smtp_security', 'smtp_user', 'smtp_from', 'smtp_from_name', 'ha_url', 'po_device']) as $k) {
             if (isset($_POST[$k]) && is_string($_POST[$k])) {
                 $old[$k] = substr($_POST[$k], 0, 300);
             }
@@ -684,7 +744,7 @@ route('POST', '/settings', function () {
     $portalChanged = isset($new['portal_sans']) && $new['portal_sans'] !== $s['portal_sans'];
     App::saveSettings($new);
     $logged = $new;
-    unset($logged['smtp_pass'], $logged['ha_token']);
+    unset($logged['smtp_pass'], $logged['ha_token'], $logged['po_token'], $logged['po_user']);
     App::audit('settings_saved', json_encode($logged));
     App::flash('Instellingen opgeslagen');
     if ($portalChanged && $s['ica_installed'] === '1') {
@@ -812,6 +872,13 @@ route('POST', '/pki/keyvault/relink', function () {
 });
 function passphrase(bool $confirm = false): string
 {
+    // root-passphrase opgesplitst (Shamir): de delen worden alleen in het geheugen samengevoegd
+    $sh = $_POST['passphrase_shares'] ?? '';
+    if (!$confirm && is_string($sh) && trim($sh) !== '') {
+        $p = Shamir::combine($sh);
+        App::audit('root_passphrase_shares', 'set ' . Shamir::setOf($sh) . ' (' . count(Shamir::parse($sh)) . ' delen)');
+        return $p;
+    }
     $p = $_POST['passphrase'] ?? '';
     if (!is_string($p) || strlen($p) < 12) {
         throw new HttpError(400, 'De root-passphrase moet minimaal 12 tekens zijn.');
@@ -946,12 +1013,87 @@ route('POST', '/pki/ca/install', function () {
     }
     redirect('/pki');
 });
-route('POST', '/pki/control/(ca)/(start|stop|restart)', function (string $svc, string $action) {
+// ---- root-passphrase opsplitsen (Shamir): delen maken en controleren; niets wordt opgeslagen
+route('GET', '/pki/shamir', function () {
+    App::require('admin');
+    App::view('shamir', ['res' => null]);
+});
+route('POST', '/pki/shamir', function () {
+    App::checkCsrf();
+    $u = App::require('admin');
+    [$k, $n] = array_map('intval', explode('/', post('scheme', '2/3')) + [1 => 3]);
+    try {
+        if (!in_array("$k/$n", ['2/3', '2/4', '3/4', '3/5'], true)) {
+            throw new HttpError(400, 'Kies een verdeling.');
+        }
+        $p = passphrase(true);
+        $shares = Shamir::split($p, $k, $n);
+        App::audit('root_passphrase_split', "$k van $n, set " . Shamir::setOf($shares[0]), $u['username']);
+        // direct tonen, niet via de sessie: sessies staan op schijf en de delen mogen nergens bewaard worden
+        header('Cache-Control: no-store');
+        App::view('shamir', ['res' => ['shares' => $shares, 'k' => $k, 'n' => $n, 'set' => Shamir::setOf($shares[0])]]);
+    } catch (HttpError $e) {
+        App::flash($e->getMessage(), 'err');
+    }
+    redirect('/pki/shamir');
+});
+route('POST', '/pki/shamir/check', function () {
+    App::checkCsrf();
+    App::require('admin');
+    try {
+        $sh = (string)($_POST['passphrase_shares'] ?? '');
+        $p = Shamir::combine($sh);
+        $ok = isset($_POST['passphrase']) && is_string($_POST['passphrase']) && $_POST['passphrase'] !== ''
+            ? (hash_equals($p, $_POST['passphrase']) ? ' en komen overeen met de passphrase die je intypte' : null) : '';
+        if ($ok === null) {
+            App::flash('De delen combineren, maar NIET tot de passphrase die je intypte.', 'err');
+        } else {
+            App::flash('De delen zijn geldig (set ' . Shamir::setOf($sh) . ', ' . strlen($p) . ' tekens)' . $ok . '.');
+        }
+    } catch (HttpError $e) {
+        App::flash($e->getMessage(), 'err');
+    }
+    redirect('/pki/shamir#controleren');
+});
+// ---- extra intermediate uitrollen (pop-up op /pki): de root tekent, met name constraints per domein/netwerk
+route('POST', '/pki/ca/deploy', function () {
+    App::checkCsrf();
+    $u = App::require('admin');
+    $form = array_intersect_key(array_map(fn($v) => is_string($v) ? mb_substr($v, 0, 2000) : '', $_POST),
+        array_flip(['name', 'slug', 'key_type', 'days', 'dns', 'ips', 'excl', 'acme_host', 'no_constraints']));
+    $steps = [];
+    try {
+        $pass = passphrase();
+        $key = vaultKey();
+        @set_time_limit(900);
+        $c = Cas::deploy($form, $pass, $key, $u['username'], function (string $s) use (&$steps) {
+            $steps[] = $s;
+        });
+        unset($_SESSION['ca_form']);
+        App::flash("Intermediate {$c['name']} is uitgerold en actief. Kies hem in een template, of gebruik ACME: {$c['acme']}");
+        redirect('/pki#ca-' . $c['slug']);
+    } catch (Redirect $r) {
+        throw $r;
+    } catch (\Throwable $e) {
+        $_SESSION['ca_form'] = $form;
+        App::flash(($steps ? 'Uitrollen mislukt bij stap "' . end($steps) . '": ' : 'Uitrollen mislukt: ') . $e->getMessage(), 'err');
+        redirect('/pki?uitrollen=1');
+    }
+});
+route('POST', '/pki/ca/([a-z][a-z0-9]{1,15})/forget', function (string $slug) {
+    App::checkCsrf();
+    App::require('admin');
+    Cas::forget($slug);
+    App::flash("Mislukte uitrol $slug verwijderd.");
+    redirect('/pki');
+});
+route('POST', '/pki/control/(ca(?:-[a-z][a-z0-9]{1,15})?)/(start|stop|restart)', function (string $svc, string $action) {
     App::checkCsrf();
     App::require('admin');
     App::agent()->call("control/$svc/$action", []);
     App::audit("control_$svc", $action);
-    App::flash("Intermediate CA: $action uitgevoerd");
+    $slug = $svc === 'ca' ? '' : substr($svc, 3);
+    App::flash('Intermediate ' . Cas::label($slug) . ": $action uitgevoerd");
     redirect('/pki');
 });
 route('POST', '/pki/portal-cert', function () {
@@ -961,7 +1103,7 @@ route('POST', '/pki/portal-cert', function () {
     App::flash('Nieuw portal-certificaat uitgegeven.');
     redirect('/pki');
 });
-route('GET', '/pki/logs/(rzpki-[a-z]+)', function (string $name) {
+route('GET', '/pki/logs/(rzpki-[a-z]+(?:-[a-z][a-z0-9]{1,15})?)', function (string $name) {
     App::require('admin');
     $l = App::agent()->call("logs/$name?lines=300");
     App::view('logs', ['name' => $name, 'logs' => $l['logs'] ?? '']);
@@ -995,7 +1137,7 @@ route('GET', '/certs/([0-9a-f]+)/(pem|der|fullchain)', function (string $hex, st
     $name = preg_replace('/[^A-Za-z0-9._-]/', '_', $c['cn']);
     match ($fmt) {
         'der' => App::download(Crypto::pemToDer($c['pem']), "$name.cer", 'application/pkix-cert'),
-        'fullchain' => App::download($c['pem'] . Pki::publicFile('intermediate.crt.pem'), "$name-fullchain.pem", 'application/x-pem-file'),
+        'fullchain' => App::download($c['pem'] . Cas::issuerOf($c['pem']), "$name-fullchain.pem", 'application/x-pem-file'),
         default => App::download($c['pem'], "$name.pem", 'application/x-pem-file'),
     };
 });
@@ -1101,8 +1243,8 @@ route('POST', '/certs/([0-9a-f]+)/revoke', function (string $hex) {
     if (!isset(REVOKE_REASONS[$code])) {
         throw new HttpError(400, 'Ongeldige reden');
     }
-    App::stepCa()->revoke($c['serial_dec'], $code, REVOKE_REASONS[$code]);
-    @unlink(App::$data . '/cache/ica.crl');
+    Cas::client($c['ca'])->revoke($c['serial_dec'], $code, REVOKE_REASONS[$code]);
+    @unlink(App::$data . '/cache/' . ($c['ca'] === '' ? 'ica' : "ica-{$c['ca']}") . '.crl');
     $st = App::$db->prepare("SELECT * FROM requests WHERE serial_hex = ? AND key_file IS NOT NULL AND key_file <> ''");
     $st->execute([$c['serial_hex']]);
     foreach ($st->fetchAll() as $rq) {
@@ -1752,7 +1894,9 @@ function apiRequest(array $r): array
 }
 route('GET', '/api/v1/ca', fn() => App::json(['root' => Pki::publicFile('root.crt.pem'),
     'intermediate' => Pki::publicFile('intermediate.crt.pem'), 'fqdn' => App::setting('fqdn'),
-    'acme_directory' => 'https://' . App::setting('fqdn') . ':' . (getenv('CA_PUBLIC_PORT') ?: '9000') . '/acme/acme/directory']));
+    'acme_directory' => 'https://' . App::setting('fqdn') . ':' . (getenv('CA_PUBLIC_PORT') ?: '9000') . '/acme/acme/directory',
+    'intermediates' => array_values(array_map(fn($c) => ['code' => $c['slug'] === '' ? 'standaard' : $c['slug'], 'name' => $c['name'],
+        'certificate' => $c['cert_pem'], 'constraints' => $c['nc'], 'acme_directory' => $c['acme']], Cas::all(true)))]));
 route('GET', '/api/v1/templates', function () {
     [$u] = apiUser();
     App::json(array_values(array_map(fn($t) => ['id' => $t['id'], 'code' => $t['slug'], 'name' => $t['name'],
@@ -1917,6 +2061,86 @@ function backup_list(): array
 }
 // ====================================================================== netwerkscan
 // ====================================================================== installaties (rzpki deploy)
+// ====================================================================== SSH-certificaten
+route('GET', '/ssh/(user|host)_ca\.pub', function (string $t) {
+    $k = App::setting("ssh_{$t}_ca");
+    if ($k === '') {
+        throw new HttpError(404, 'De SSH-CA staat niet aan');
+    }
+    header('Cache-Control: public, max-age=3600');
+    App::download($k . "\n", "rzpki_{$t}_ca.pub", 'text/plain');
+});
+route('GET', '/ssh', function () {
+    $u = App::require();
+    $res = $_SESSION['ssh_result'] ?? null;
+    unset($_SESSION['ssh_result']);
+    App::view('ssh', ['res' => $res, 'list' => Ssh::list($u['role'] === 'admin' ? null : $u['username'])]);
+});
+route('POST', '/ssh/enable', function () {
+    App::checkCsrf();
+    $u = App::require('admin');
+    @set_time_limit(600);
+    try {
+        Ssh::enable($u['username']);
+        App::flash('De SSH-CA staat aan. Zet de user-CA op je servers en de host-CA bij je clients (zie hieronder).');
+    } catch (\Throwable $e) {
+        App::flash('SSH-CA aanzetten mislukt: ' . $e->getMessage(), 'err');
+    }
+    redirect('/ssh');
+});
+route('POST', '/ssh/settings', function () {
+    App::checkCsrf();
+    $u = App::require('admin');
+    $n = ['ssh_user_hours' => (int)post('ssh_user_hours'), 'ssh_user_max_hours' => (int)post('ssh_user_max_hours'),
+        'ssh_host_days' => (int)post('ssh_host_days'), 'ssh_host_max_days' => (int)post('ssh_host_max_days')];
+    if ($n['ssh_user_max_hours'] < 1 || $n['ssh_user_max_hours'] > 8760 || $n['ssh_user_hours'] < 1 || $n['ssh_user_hours'] > $n['ssh_user_max_hours']
+        || $n['ssh_host_max_days'] < 1 || $n['ssh_host_max_days'] > 3650 || $n['ssh_host_days'] < 1 || $n['ssh_host_days'] > $n['ssh_host_max_days']) {
+        App::flash('Ongeldige geldigheid: standaard moet tussen 1 en het maximum liggen (gebruikers max. 8760 uur, hosts max. 3650 dagen).', 'err');
+        redirect('/ssh#instellingen');
+    }
+    App::saveSettings(array_map('strval', $n));
+    try {
+        Ssh::reconfigure();
+        App::flash('Geldigheid opgeslagen en step-ca bijgewerkt.');
+    } catch (\Throwable $e) {
+        App::flash('Opgeslagen, maar step-ca bijwerken mislukte: ' . $e->getMessage(), 'err');
+    }
+    App::audit('ssh_settings', json_encode($n), $u['username']);
+    redirect('/ssh#instellingen');
+});
+route('POST', '/ssh/(user|host)', function (string $type) {
+    App::checkCsrf();
+    $u = App::require();
+    try {
+        $r = $type === 'user'
+            ? Ssh::issueUser($u, (string)($_POST['public_key'] ?? ''), post('principals'), (int)post('hours'), 'portal')
+            : Ssh::issueHost($u, (string)($_POST['public_key'] ?? ''), post('hostnames'), (int)post('days'), 'portal');
+        $_SESSION['ssh_result'] = $r;
+    } catch (HttpError $e) {
+        App::flash($e->getMessage(), 'err');
+        $_SESSION['ssh_form'] = ['type' => $type, 'public_key' => mb_substr((string)($_POST['public_key'] ?? ''), 0, 4000),
+            'principals' => post('principals'), 'hostnames' => post('hostnames')];
+    }
+    redirect('/ssh#' . $type);
+});
+route('POST', '/api/v1/ssh/(user|host)', function (string $type) {
+    [$u] = apiUser();
+    $b = json_decode((string)file_get_contents('php://input'), true) ?: [];
+    $pr = is_array($b['principals'] ?? null) ? implode(',', $b['principals']) : (string)($b['principals'] ?? '');
+    $hn = is_array($b['hostnames'] ?? null) ? implode(',', $b['hostnames']) : (string)($b['hostnames'] ?? '');
+    $r = $type === 'user'
+        ? Ssh::issueUser($u, (string)($b['public_key'] ?? ''), $pr, (int)($b['hours'] ?? 0), 'api')
+        : Ssh::issueHost($u, (string)($b['public_key'] ?? ''), $hn, (int)($b['days'] ?? 0), 'api');
+    App::json(['certificate' => $r['cert'], 'valid_before' => date('c', $r['valid_before']), 'principals' => $r['principals'],
+        'key_id' => $r['key_id'], 'user_ca' => App::setting('ssh_user_ca'), 'host_ca' => App::setting('ssh_host_ca')], 201);
+});
+route('GET', '/api/v1/ssh', function () {
+    apiUser();
+    App::json(['enabled' => Ssh::enabled(), 'user_ca' => App::setting('ssh_user_ca'), 'host_ca' => App::setting('ssh_host_ca'),
+        'user_hours' => (int)App::setting('ssh_user_hours'), 'user_max_hours' => (int)App::setting('ssh_user_max_hours'),
+        'host_days' => (int)App::setting('ssh_host_days'), 'host_pattern' => Ssh::hostPattern()]);
+});
+
 route('GET', '/deployments', function () {
     $u = App::require();
     $admin = $u['role'] === 'admin';

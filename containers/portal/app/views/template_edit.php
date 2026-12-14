@@ -53,7 +53,11 @@ $chk = fn(bool $on) => $on ? ' checked' : ''; $ica = (int)$s['ica_days'] ?: 3650
   </div>
   <label class="check"><input type="checkbox" name="restrict_domains"<?= $chk($t['restrict_domains']) ?>> Alleen deze domeinen <span class="hint">(geldt voor DNS-namen en e-maildomeinen; subdomeinen mogen)</span></label>
   <input type="text" name="domains" value="<?= e(implode(', ', $t['domains'])) ?>" placeholder="thuis.lan, example.nl">
-  <p class="small mute">De name constraints van de intermediate (<?= e($s['name_constraints'] ?: 'geen') ?>) gelden daarnaast altijd.</p>
+  <?php $cas = Cas::all(true); ?>
+  <label>Intermediate <span class="hint">welke CA tekent · zijn name constraints gelden daarnaast altijd</span></label>
+  <select name="ca"><?php if (!$cas): ?><option value="">standaard</option><?php endif; ?><?php foreach ($cas as $slug => $ca): ?>
+    <option value="<?= e($slug) ?>"<?= ($t['ca'] ?? '') === $slug ? ' selected' : '' ?>><?= e($ca['label'] . ' — ' . Cas::ncText($ca)) ?></option>
+  <?php endforeach; ?><?php if (($t['ca'] ?? '') !== '' && !isset($cas[$t['ca']])): ?><option value="" selected>(<?= e($t['ca']) ?> is niet actief — standaard)</option><?php endif; ?></select>
   <label>Vaste onderwerpvelden <span class="hint">leeg = niet opnemen; Organisatie leeg = "<?= e($s['org']) ?>"</span></label>
   <div class="row">
     <div><label class="small">Organisatie (O)</label><input type="text" name="subj_o" maxlength="64" value="<?= e($t['subject']['o']) ?>"></div>

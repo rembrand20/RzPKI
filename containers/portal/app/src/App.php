@@ -88,8 +88,10 @@ final class App
         Network::migrate($ai, $text);
         Monitor::migrate($ai, $text);
         Deployments::migrate($ai, $text);
+        Cas::migrate($ai, $text);
+        Ssh::migrate($ai, $text);
         // kolommen toegevoegd in latere versies
-        foreach (['requests' => ['key_downloaded_at INT', 'template_id INT', 'days INT'],
+        foreach (['requests' => ['key_downloaded_at INT', 'template_id INT', 'days INT', "ca VARCHAR(16) NOT NULL DEFAULT ''"],
                   'users' => ['totp_secret VARCHAR(255)', 'totp_last BIGINT', 'wa_handle VARCHAR(64)', 'uk_pub VARCHAR(64)', 'uk_sec TEXT']] as $tbl => $cols) {
             foreach ($cols as $col) {
                 try {
@@ -134,7 +136,7 @@ final class App
     public static function settings(): array
     {
         if (self::$settingsCache === null) {
-            $s = self::DEFAULTS;
+            $s = self::DEFAULTS + Pushover::defaults() + Ssh::defaults();
             foreach (self::$db->query('SELECT k, v FROM settings') as $r) {
                 $s[$r['k']] = $r['v'];
             }

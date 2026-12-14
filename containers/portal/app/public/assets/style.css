@@ -254,3 +254,11 @@ details.deploy select{max-width:340px;margin:8px 0}
 .pv-fp{word-break:break-all}
 .pv-raw{margin-top:10px}.pv-raw pre{max-height:320px;overflow:auto;font-size:12px}
 ul.plain{list-style:none;padding:0;margin:0}ul.plain li{padding:5px 0}textarea#deploy-cmd{width:100%;margin:6px 0;min-height:0;height:auto;resize:vertical}
+/* pop-up (dialog) */
+dialog.modal{border:1px solid var(--line);border-radius:var(--radius);background:var(--card);color:var(--ink);box-shadow:var(--shadow);
+  padding:20px 24px;width:min(680px,94vw);max-height:92vh;overflow:auto}
+dialog.modal::backdrop{background:rgba(8,14,28,.55);-webkit-backdrop-filter:blur(2px);backdrop-filter:blur(2px)}
+dialog.modal h2{margin-top:0}dialog.modal textarea{min-height:0;height:auto}dialog.modal h3{margin:16px 0 4px;font-size:15px}
+form.inline{display:inline-flex;margin:0 2px}.err-text{color:var(--err)}
+details.shares{margin:6px 0}details.shares textarea{min-height:0}
+@media print{.share{page-break-after:always}.share .actions,#delen>.actions,#delen>.flash,#controleren{display:none!important}}

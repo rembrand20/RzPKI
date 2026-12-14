@@ -8,6 +8,7 @@
 //	rzpki fetch   <id> [--out DIR] [--store]
 //	rzpki list
 //	rzpki deploy add|run|list|remove|profiles|timer         (zie deploy.go)
+//	rzpki ssh login|host|trust                              (zie ssh.go)
 package main
 
 import (
@@ -50,6 +51,41 @@ type config struct {
 	Server string `json:"server"`
 	Token  string `json:"token"`
 	Root   string `json:"root_pem"`
+	// Vorige root, na een rootwissel in het portal: blijft vertrouwd zolang apps nog een oud certificaat serveren.
+	PrevRoot string `json:"root_prev_pem,omitempty"`
+}
+
+// trustPEM is de huidige root plus (na een rootwissel) de vorige.
+func (c *config) trustPEM() string {
+	return strings.TrimSpace(c.Root) + "\n" + strings.TrimSpace(c.PrevRoot) + "\n"
+}
+
+// syncRoot haalt de huidige root op bij het portal (via de al vertrouwde verbinding). Is die vervangen,
+// dan wordt de nieuwe bewaard en de vorige onthouden; anders faalt elke controle na een rootwissel.
+func syncRoot(cfg *config) {
+	var ca struct {
+		Root string `json:"root"`
+	}
+	if newClient(cfg).do("GET", "/api/v1/ca", nil, &ca) != nil {
+		return
+	}
+	nr := strings.TrimSpace(ca.Root)
+	if nr == "" || nr == strings.TrimSpace(cfg.Root) {
+		return
+	}
+	b, _ := pem.Decode([]byte(nr))
+	if b == nil {
+		return
+	}
+	if crt, err := x509.ParseCertificate(b.Bytes); err != nil || !crt.IsCA {
+		return
+	}
+	cfg.PrevRoot, cfg.Root = cfg.Root, nr+"\n"
+	if err := saveConfig(cfg); err != nil {
+		fmt.Fprintln(os.Stderr, "Let op: het portal heeft een nieuwe root, maar de config kon niet worden bijgewerkt:", err)
+		return
+	}
+	fmt.Fprintln(os.Stderr, "Het portal heeft een nieuwe root; config bijgewerkt (de vorige blijft voorlopig vertrouwd).")
 }
 
 func isAdmin() bool {
@@ -101,7 +137,7 @@ type client struct {
 
 func newClient(cfg *config) *client {
 	pool := x509.NewCertPool()
-	pool.AppendCertsFromPEM([]byte(cfg.Root))
+	pool.AppendCertsFromPEM([]byte(cfg.trustPEM()))
 	return &client{cfg: cfg, http: &http.Client{Timeout: 60 * time.Second,
 		Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}}}}
 }
@@ -473,6 +509,7 @@ func cmdFetch(args []string) error {
 	if err != nil {
 		return err
 	}
+	syncRoot(cfg)
 	var r apiRequest
 	if err := newClient(cfg).do("GET", fmt.Sprintf("/api/v1/requests/%d", id), nil, &r); err != nil {
 		return err
@@ -731,6 +768,9 @@ Gebruik:
                                        automatisch installeren en vernieuwen (SABnzbd, *arr, qBittorrent,
                                        NZBGet, Jellyfin, Tautulli, of losse PEM/PFX-bestanden)
   rzpki deploy run | list | remove NAAM | profiles | timer
+  rzpki ssh login [--key PAD.pub] [--hours N]   kort geldig SSH-gebruikerscertificaat
+  rzpki ssh host  [--name a,b] [--install]      hostcertificaat (+ sshd instellen, als root)
+  rzpki ssh trust [--pattern '*.thuis.lan']     hostcertificaten vertrouwen (known_hosts)
   rzpki version
 
 Exitcodes: 0 = ok/uitgegeven, 2 = nog pending, 1 = fout
@@ -760,6 +800,8 @@ func main() {
 		err = cmdList()
 	case "deploy":
 		err = cmdDeploy(os.Args[2:])
+	case "ssh":
+		err = cmdSSH(os.Args[2:])
 	case "version", "--version":
 		fmt.Println("rzpki", version)
 	default:

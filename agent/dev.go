@@ -22,17 +22,33 @@ import (
 )
 
 var (
-	devDir   = env("RZPKI_DEV", "/tmp/rzdev")
-	devBin   = env("RZPKI_DEV_BIN", "/usr/local/bin")
-	devDB    = env("RZPKI_DEV_DB", "127.0.0.1:3306")
-	devMu    sync.Mutex
-	devRoot  bool
-	devCA    *exec.Cmd
-	devCAerr string
+	devDir  = env("RZPKI_DEV", "/tmp/rzdev")
+	devBin  = env("RZPKI_DEV_BIN", "/usr/local/bin")
+	devDB   = env("RZPKI_DEV_DB", "127.0.0.1:3306")
+	devMu   sync.Mutex
+	devRoot bool
+	devCAs  = map[string]*exec.Cmd{}     // containernaam -> step-ca-proces
+	devDone = map[string]chan struct{}{} // containernaam -> gesloten als het proces stopt
 )
 
-func devPath(p string) string {
-	return strings.NewReplacer("/home/step", filepath.Join(devDir, "step")).Replace(p)
+// devStep: de map die in productie het volume van die CA is.
+func devStep(slug string) string {
+	if slug == "" {
+		return filepath.Join(devDir, "step")
+	}
+	return filepath.Join(devDir, "step-"+slug)
+}
+
+func devPath(slug, p string) string {
+	return strings.NewReplacer("/home/step", devStep(slug)).Replace(p)
+}
+
+func devSlug(container string) (string, bool) {
+	if container == "rzpki-ca" {
+		return "", true
+	}
+	s, ok := strings.CutPrefix(container, "rzpki-ca-")
+	return s, ok
 }
 
 func init() {
@@ -52,11 +68,16 @@ func init() {
 				return "stopped"
 			}
 			return "absent"
-		case "rzpki-ca":
-			if devCA != nil && devCA.ProcessState == nil {
-				return "running"
+		}
+		if _, ok := devSlug(name); ok {
+			if c := devCAs[name]; c != nil {
+				select {
+				case <-devDone[name]:
+				default:
+					return "running"
+				}
 			}
-			if _, err := os.Stat(filepath.Join(quadletDir, "rzpki-ca.container")); err == nil {
+			if _, err := os.Stat(filepath.Join(quadletDir, name+".container")); err == nil {
 				return "stopped"
 			}
 			return "absent"
@@ -81,26 +102,36 @@ func init() {
 				_ = os.MkdirAll(ca, 0o700)
 				devRoot = true
 			}
-		case "rzpki-ca.service":
-			if (action == "stop" || action == "restart") && devCA != nil && devCA.Process != nil {
-				_ = devCA.Process.Signal(syscall.SIGTERM)
-				_, _ = devCA.Process.Wait()
-				devCA = nil
-			}
-			if action == "start" || action == "restart" {
-				lf, _ := os.OpenFile(filepath.Join(devDir, "step-ca.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-				devCA = exec.Command(filepath.Join(devBin, "step-ca"), filepath.Join(devDir, "step/config/ca.json"))
-				devCA.Stdout, devCA.Stderr = lf, lf
-				if err := devCA.Start(); err != nil {
-					devCA = nil
-					return err
-				}
-				go func(c *exec.Cmd) { _ = c.Wait() }(devCA)
-			}
 		case "rzpki-portal.service", "rzpki-db.service":
 			// dev: het portal (php -S) en MariaDB draaien los
 		default:
-			return fmt.Errorf("dev: onbekende unit %s", unit)
+			name := strings.TrimSuffix(unit, ".service")
+			slug, ok := devSlug(name)
+			if !ok {
+				return fmt.Errorf("dev: onbekende unit %s", unit)
+			}
+			if c := devCAs[name]; (action == "stop" || action == "restart") && c != nil && c.Process != nil {
+				_ = c.Process.Signal(syscall.SIGTERM)
+				select {
+				case <-devDone[name]:
+				case <-time.After(10 * time.Second):
+					_ = c.Process.Kill()
+					<-devDone[name]
+				}
+				delete(devCAs, name)
+			}
+			if action == "start" || action == "restart" {
+				lf, _ := os.OpenFile(devLog(name), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+				c := exec.Command(filepath.Join(devBin, "step-ca"), filepath.Join(devStep(slug), "config/ca.json"))
+				c.Stdout, c.Stderr = lf, lf
+				if err := c.Start(); err != nil {
+					return err
+				}
+				devCAs[name] = c
+				done := make(chan struct{})
+				devDone[name] = done
+				go func(c *exec.Cmd) { _ = c.Wait(); close(done) }(c)
+			}
 		}
 		return nil
 	}
@@ -122,19 +153,23 @@ func init() {
 		return runCmd(cmd, stdin)
 	}
 
-	stepRun = func(stdin, shell string) (string, error) {
-		cmd := exec.Command("/bin/sh", "-c", devPath(shell))
-		in := strings.ReplaceAll(devPath(stdin), "tcp(rzpki-db:3306)", "tcp("+devDB+")")
+	stepRun = func(slug, stdin, shell string) (string, error) {
+		cmd := exec.Command("/bin/sh", "-c", devPath(slug, shell))
+		in := strings.ReplaceAll(devPath(slug, stdin), "tcp(rzpki-db:3306)", "tcp("+devDB+")")
+		if slug != "" { // zonder containers luistert elke step-ca direct op zijn hostpoort
+			in = strings.ReplaceAll(in, `"address":":9000"`, `"address":":`+caPortOf(slug)+`"`)
+		}
 		return runCmd(cmd, in)
 	}
 
-	createCAVolume = func() {}
+	createCAVolume = func(slug string) { _ = os.MkdirAll(devStep(slug), 0o700) }
 
 	// backup/herstel: lokale MariaDB (als root) en mappen in plaats van Podman-volumes
 	devVol := func(name string) string {
+		if slug, ok := devSlug(name); ok {
+			return devStep(slug)
+		}
 		switch name {
-		case "rzpki-ca":
-			return filepath.Join(devDir, "step")
 		case "rzpki-root":
 			return filepath.Join(devDir, "root/vault")
 		case "rzpki-portal":
@@ -169,13 +204,20 @@ func init() {
 		return runStream(r, io.Discard, "tar", "-C", d, "-xf", "-")
 	}
 	containerLogs = func(name string, lines int) (string, error) {
-		b, _ := os.ReadFile(filepath.Join(devDir, "step-ca.log"))
+		b, _ := os.ReadFile(devLog(name))
 		if len(b) > 4000 {
 			b = b[len(b)-4000:]
 		}
 		return string(b), nil
 	}
 	portalReloadCmd = func() error { return nil }
+}
+
+func devLog(container string) string {
+	if container == "rzpki-ca" {
+		return filepath.Join(devDir, "step-ca.log")
+	}
+	return filepath.Join(devDir, container+".log")
 }
 
 func dirExists(p string) bool { st, err := os.Stat(p); return err == nil && st.IsDir() }

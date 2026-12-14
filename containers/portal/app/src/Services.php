@@ -6,14 +6,20 @@ namespace RzPKI;
 /** Overzicht van alle certificaten uit de step-ca database (incl. ACME). */
 final class Certs
 {
-    private static function db(): string
-    {
-        return preg_replace('/[^a-z0-9_]/i', '', getenv('STEPCA_DB') ?: 'stepca');
-    }
-
+    /** Alle certificaten van alle intermediates (veld ca: '' = standaard, anders de korte naam). */
     public static function all(): array
     {
-        $db = self::db();
+        $out = [];
+        foreach (array_keys(Cas::all(true)) ?: [''] as $slug) {
+            array_push($out, ...self::fromDb((string)$slug));
+        }
+        usort($out, fn($a, $b) => $b['not_before'] <=> $a['not_before']);
+        return $out;
+    }
+
+    private static function fromDb(string $slug): array
+    {
+        $db = Cas::db($slug);
         try {
             $rows = App::$db->query("SELECT nkey, nvalue FROM `$db`.x509_certs")->fetchAll();
             $data = App::$db->query("SELECT nkey, nvalue FROM `$db`.x509_certs_data")->fetchAll(\PDO::FETCH_KEY_PAIR);
@@ -44,9 +50,9 @@ final class Certs
                 'revoked_at' => $rv ? strtotime($rv['RevokedAt'] ?? '') : null,
                 'revoke_reason' => $rv['Reason'] ?? '',
                 'pem' => $pem,
+                'ca' => $slug,
             ];
         }
-        usort($out, fn($a, $b) => $b['not_before'] <=> $a['not_before']);
         return $out;
     }
 
@@ -176,10 +182,16 @@ final class Requests
             if ($t) {
                 Pki::ensureCaConfig();
                 $info = Crypto::csrInfo($r['csr']);
+                // het intermediate van het template tekent; namen buiten zijn beperkingen worden geweigerd
+                $slug = Cas::forTemplate($t);
+                if ($bad = Cas::problems($slug, $r['sans'], (string)$r['cn'])) {
+                    throw new HttpError(400, implode(' ', $bad));
+                }
                 // nooit langer dan de intermediate (min. een dag marge)
-                $icaLeft = (int)floor((Crypto::certInfo(App::setting('ica_pem'))['not_after'] - time()) / 86400) - 1;
+                $icaLeft = (int)floor((Crypto::certInfo((string)Cas::get($slug)['cert_pem'])['not_after'] - time()) / 86400) - 1;
                 $days = max(1, min((int)($r['days'] ?: $t['days']), $icaLeft));
-                $res = App::stepCa()->signTemplate($r['csr'], $r['cn'], Crypto::flatSans($r['sans']), Templates::certClaims($t, $info), $days);
+                App::$db->prepare('UPDATE requests SET ca = ? WHERE id = ?')->execute([$slug, $id]);
+                $res = Cas::client($slug)->signTemplate($r['csr'], $r['cn'], Crypto::flatSans($r['sans']), Templates::certClaims($t, $info), $days);
             } else {
                 $res = App::stepCa()->sign($r['kind'], $r['csr'], $r['cn'], Crypto::flatSans($r['sans']));
             }
@@ -287,6 +299,19 @@ final class Pki
             'crl_days' => (int)$s['root_crl_days'], 'publish_base_url' => App::publishBase(),
             'name_constraints' => $s['name_constraints'], 'crl_name' => self::crlName(),
         ];
+    }
+
+    /**
+     * Een (extra) intermediate laten tekenen door de root, met eigen name constraints en geldigheid. De root gaat
+     * daarvoor even aan (vault-sleutel) en daarna weer uit; de root-CRL wordt meteen vernieuwd.
+     */
+    public static function signIntermediate(string $csr, string $pass, string $vaultKey, string $nc, int $days): string
+    {
+        $agent = App::agent();
+        $p = ['name_constraints' => $nc, 'intermediate_days' => $days] + self::rootParams($pass, $vaultKey);
+        $ica = Crypto::cleanPem($agent->call('root/sign', $p + ['csr' => $csr], 300)['cert']);
+        self::storeCrl($agent->call('root/crl', ['passphrase' => $pass, 'vault_key' => $vaultKey])['crl']);
+        return $ica;
     }
 
     /** Bestandsnaam van de CRL van de huidige root: root.crl, of root-g2.crl enz. na het vervangen van de root. */
@@ -449,8 +474,13 @@ final class Pki
                     $upd->execute([trim($ica) . "\n", $r['id']]);
                 }
             }
-            $save(['stage' => 'ca']);
             App::audit('intermediate_recertified', Crypto::certInfo($ica)['sha256']);
+            $save(['stage' => 'extra']);
+        }
+
+        if ($state['stage'] === 'extra') {
+            Cas::recertifyExtras($pass, $vaultKey, $step);
+            $save(['stage' => 'ca']);
         }
 
         if ($state['stage'] === 'ca') {
@@ -497,6 +527,9 @@ final class Pki
             $jwks[$kind] = $ca->publicJwkFor($kind) ?? throw new \RuntimeException("Provisioner-sleutel '$kind' ontbreekt");
         }
         $jwks['tpl'] = $ca->publicJwkFor('tpl') ?? $ca->createProvisionerKey('tpl');
+        if ($ssh = $ca->publicJwkFor('ssh')) {
+            $jwks['ssh'] = $ssh;
+        }
         App::agent()->call('ca/configure', [
             'ca_json' => StepCa::caJson($s, $jwks),
             'templates' => StepCa::templates($s['org'], App::publishBase() . '/crl/ica.crl'),
@@ -574,13 +607,16 @@ final class Pki
     }
 
     /** Intermediate-CRL van step-ca, 1 uur gecached. */
-    public static function icaCrl(): ?string
+    public static function icaCrl(string $slug = ''): ?string
     {
-        $cache = App::$data . '/cache/ica.crl';
+        if ($slug !== '' && !isset(Cas::all(true)[$slug])) {
+            return null;
+        }
+        $cache = App::$data . '/cache/' . ($slug === '' ? 'ica' : "ica-$slug") . '.crl';
         if (is_file($cache) && filemtime($cache) > time() - 3600) {
             return (string)file_get_contents($cache);
         }
-        $ch = curl_init((getenv('CA_URL') ?: 'https://rzpki-ca:9000') . '/1.0/crl');
+        $ch = curl_init(Cas::url($slug) . '/1.0/crl');
         curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 10,
             CURLOPT_CAINFO => App::$data . '/public/root.crt.pem']);
         $res = curl_exec($ch);

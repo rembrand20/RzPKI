@@ -60,10 +60,10 @@ say "Rootless containers mogen poort 80/443 gebruiken"
 echo "net.ipv4.ip_unprivileged_port_start=80" > /etc/sysctl.d/90-rzpki.conf
 sysctl -q --system
 
-say "Firewall: 80, 443 (portal) en 9000 (ACME / step-ca)"
+say "Firewall: 80, 443 (portal), 9000 (ACME / step-ca) en 9001-9020 (extra intermediates)"
 systemctl enable --now firewalld >/dev/null
 firewall-cmd -q --permanent --add-service=http --add-service=https
-firewall-cmd -q --permanent --add-port=9000/tcp
+firewall-cmd -q --permanent --add-port=9000/tcp --add-port=9001-9020/tcp
 firewall-cmd -q --reload
 
 CFG="$HOME_SVC/.config/rzpki"

@@ -44,7 +44,7 @@ final class Templates
             'restrict_domains' => false, 'domains' => [],
             'subject' => ['o' => '', 'ou' => '', 'c' => '', 'l' => '', 'st' => ''],
             'key_types' => ['rsa2048', 'rsa3072', 'rsa4096', 'ec256', 'ec384'], 'key_default' => 'rsa3072',
-            'key_source' => 'both', 'export' => 'vault', 'win_noexport' => false, 'aia' => true,
+            'key_source' => 'both', 'export' => 'vault', 'win_noexport' => false, 'aia' => true, 'ca' => '',
             'dl' => ['crt' => true, 'ica' => true, 'root' => false, 'pem' => true, 'pfx' => false, 'der' => false, 'merge' => true],
         ];
     }
@@ -294,6 +294,11 @@ final class Templates
         $t['requestable'] = isset($p['requestable']);
         $t['win_noexport'] = isset($p['win_noexport']);
         $t['aia'] = isset($p['aia']);
+        $ca = (string)($p['ca'] ?? '');
+        if ($ca !== '' && !isset(Cas::all(true)[$ca])) {
+            throw new HttpError(400, 'Kies een actief intermediate.');
+        }
+        $t['ca'] = $ca;
         foreach (self::DL as $k) {
             $t['dl'][$k] = isset($p['dl_' . $k]);
         }
@@ -391,6 +396,9 @@ final class Templates
                 $out[] = [400, "$m valt buiten de toegestane domeinen van \"{$t['name']}\": " . implode(', ', $t['domains']) . '.'];
             }
         }
+        foreach (Cas::problems(Cas::forTemplate($t), $s, (string)($info['cn'] ?? '')) as $m) {
+            $out[] = [400, $m];
+        }
         $days = $days ?: $t['days'];
         if ($days < 1 || $days > $t['max_days']) {
             $out[] = [400, "Geldigheid bij \"{$t['name']}\": 1 tot {$t['max_days']} dagen."];
@@ -412,7 +420,7 @@ final class Templates
         $signOnly = !array_diff($t['eku'], ['codeSigning', 'timeStamping']);
         $ku = str_starts_with($info['key'], 'RSA') && !$signOnly ? ['digitalSignature', 'keyEncipherment'] : ['digitalSignature'];
         return ['subject' => $subj, 'keyUsage' => $ku, 'extKeyUsage' => $t['eku'],
-            'aia' => $t['aia'] ? [App::publishBase() . '/ca/intermediate.crt'] : []];
+            'aia' => $t['aia'] ? [App::publishBase() . '/ca/' . (Cas::get(Cas::forTemplate($t))['file'] ?? 'intermediate') . '.crt'] : []];
     }
 
     /** @return array<string, int> serial => waarschuwingstermijn (dagen) van het template van de aanvraag */

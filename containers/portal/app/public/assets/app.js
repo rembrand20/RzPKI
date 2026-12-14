@@ -343,9 +343,37 @@
     var el = document.getElementById(id);
     if (!el) { return ''; }
     if (el.tagName === 'TEXTAREA') { return el.value; }
+    if (el.tagName === 'PRE') { return el.textContent; }
     var items = el.querySelectorAll('li');
     return items.length ? Array.prototype.map.call(items, function (li) { return li.textContent.trim(); }).join('\n') : el.textContent.replace(/\s+/g, '');
   };
+  // root-passphrase opgesplitst (Shamir): bij elk passphrase-veld kun je ook de delen plakken
+  document.querySelectorAll('form input[name=passphrase]').forEach(function (pw) {
+    var f = pw.form;
+    if (f.querySelector('[name=passphrase2]') || f.querySelector('[name=passphrase_shares]')) { return; }
+    var d = document.createElement('details');
+    d.className = 'shares';
+    d.innerHTML = '<summary class="small">Passphrase opgesplitst? Plak de delen</summary>'
+      + '<textarea name="passphrase_shares" class="mono" rows="3" placeholder="RZPKI-SSS1-… (één deel per regel)"></textarea>';
+    var box = pw.closest('.row') || pw.parentNode;
+    box.parentNode.insertBefore(d, box.nextSibling);
+    var ta = d.querySelector('textarea');
+    ta.addEventListener('input', function () {
+      var on = ta.value.trim() !== '';
+      pw.required = !on; pw.disabled = on;
+    });
+  });
+  // pop-ups: <button data-open-dialog="id"> opent <dialog id>; data-close-dialog sluit; data-open op de dialog opent direct
+  document.querySelectorAll('[data-open-dialog]').forEach(function (b) {
+    b.addEventListener('click', function () {
+      var d = document.getElementById(b.getAttribute('data-open-dialog'));
+      if (d && d.showModal) { d.showModal(); }
+    });
+  });
+  document.querySelectorAll('dialog [data-close-dialog]').forEach(function (b) {
+    b.addEventListener('click', function () { b.closest('dialog').close(); });
+  });
+  document.querySelectorAll('dialog[data-open]').forEach(function (d) { if (d.showModal) { d.showModal(); } });
   document.querySelectorAll('[data-copy]').forEach(function (b) {
     b.addEventListener('click', function () {
       var t = textOf(b.getAttribute('data-copy')), label = b.textContent;

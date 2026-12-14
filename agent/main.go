@@ -112,16 +112,16 @@ func parseCert(p string) (*x509.Certificate, error) {
 // ------------------------------------------------------------------ quadlets
 const caQuadlet = `# Beheerd door rzpki-agent - intermediate CA (step-ca)
 [Unit]
-Description=Rz//PKI intermediate CA (step-ca)
+Description=Rz//PKI intermediate CA %[1]s (step-ca)
 After=rzpki-db.service
 Requires=rzpki-db.service
 
 [Container]
-Image=%s
-ContainerName=rzpki-ca
-Network=%s
-PublishPort=%s:9000
-Volume=rzpki-ca:/home/step:Z
+Image=%[2]s
+ContainerName=%[1]s
+Network=%[3]s
+PublishPort=%[4]s:9000
+Volume=%[1]s:/home/step:Z
 # Het image start standaard met --password-file; onze intermediate-sleutel heeft geen wachtwoord.
 Exec=/usr/local/bin/step-ca /home/step/config/ca.json
 NoNewPrivileges=true
@@ -144,6 +144,7 @@ type caParams struct {
 	Templates       map[string]string `json:"templates"`
 	RootPEM         string            `json:"root_pem"`
 	IntermediatePEM string            `json:"intermediate_pem"`
+	CA              string            `json:"ca"` // leeg = standaard-CA, anders een extra intermediate
 }
 
 func caPrepare(p caParams) (any, error) {
@@ -155,24 +156,37 @@ func caPrepare(p caParams) (any, error) {
 	if kty == "" {
 		return nil, fail("onbekend sleuteltype")
 	}
-	if st := containerState("rzpki-ca"); st == "running" {
-		return nil, fail("de intermediate CA draait al; stop hem eerst als je opnieuw wilt installeren")
+	port := caPort
+	if p.CA != "" {
+		var err error
+		if port, err = registerCA(p.CA); err != nil {
+			return nil, err
+		}
+		if err := ensureCADB(p.CA); err != nil {
+			return nil, err
+		}
 	}
-	createCAVolume()
+	if st := containerState(caName(p.CA)); st == "running" {
+		return nil, fail("deze intermediate CA draait al; stop hem eerst als je opnieuw wilt installeren")
+	}
+	createCAVolume(p.CA)
 	// CN gaat via stdin om quoting-problemen te voorkomen
 	script := `set -e; read -r CN; mkdir -p /home/step/certs /home/step/secrets /home/step/config /home/step/templates
 step certificate create "$CN" /home/step/certs/intermediate.csr /home/step/secrets/intermediate_ca_key --csr ` + kty + ` --no-password --insecure -f >/dev/null 2>&1
 chmod 600 /home/step/secrets/intermediate_ca_key; cat /home/step/certs/intermediate.csr`
-	out, err := stepRun(p.CN+"\n", script)
+	out, err := stepRun(p.CA, p.CN+"\n", script)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"csr": out}, nil
+	return map[string]any{"csr": out, "port": port}, nil
 }
 
 var tplNames = map[string]bool{"web.tpl": true, "acme.tpl": true, "client.tpl": true, "code.tpl": true, "tpl.tpl": true}
 
 func caInstall(p caParams) (any, error) {
+	if err := checkCA(p.CA); err != nil {
+		return nil, err
+	}
 	root, err := parseCert(p.RootPEM)
 	if err != nil {
 		return nil, fail("root: %v", err)
@@ -198,7 +212,7 @@ func caInstall(p caParams) (any, error) {
 		}
 	}
 	// Controleer dat het cert bij de sleutel in het volume hoort
-	csrOut, err := stepRun("", "cat /home/step/certs/intermediate.csr")
+	csrOut, err := stepRun(p.CA, "", "cat /home/step/certs/intermediate.csr")
 	if err != nil {
 		return nil, fail("geen voorbereide intermediate gevonden (eerst prepare)")
 	}
@@ -224,28 +238,28 @@ func caInstall(p caParams) (any, error) {
 		files["/home/step/templates/"+n] = c
 	}
 	for path, content := range files {
-		if _, err := stepRun(content, "cat > '"+path+"'"); err != nil {
+		if _, err := stepRun(p.CA, content, "cat > '"+path+"'"); err != nil {
 			return nil, err
 		}
 	}
-	if _, err := stepRun("", "chmod 600 /home/step/config/ca.json"); err != nil {
+	if _, err := stepRun(p.CA, "", "chmod 600 /home/step/config/ca.json"); err != nil {
 		return nil, err
 	}
-	if err := writeFile(filepath.Join(quadletDir, "rzpki-ca.container"),
-		fmt.Sprintf(caQuadlet, stepImage, network, caPort), 0o644); err != nil {
+	if err := writeFile(filepath.Join(quadletDir, caName(p.CA)+".container"),
+		fmt.Sprintf(caQuadlet, caName(p.CA), stepImage, network, caPortOf(p.CA)), 0o644); err != nil {
 		return nil, err
 	}
 	if err := unitCtl("daemon-reload", ""); err != nil {
 		return nil, err
 	}
-	_ = unitCtl("stop", "rzpki-ca.service")
-	if err := unitCtl("start", "rzpki-ca.service"); err != nil {
+	_ = unitCtl("stop", caUnit(p.CA))
+	if err := unitCtl("start", caUnit(p.CA)); err != nil {
 		return nil, err
 	}
-	if err := waitHealth(root, 90*time.Second); err != nil {
-		logs, _ := containerLogs("rzpki-ca", 30)
+	if err := waitHealth(p.CA, root, 90*time.Second); err != nil {
+		logs, _ := containerLogs(caName(p.CA), 30)
 		// Niet blijven herstarten; zo kan de installatie meteen opnieuw.
-		_ = unitCtl("stop", "rzpki-ca.service")
+		_ = unitCtl("stop", caUnit(p.CA))
 		return nil, fail("step-ca start niet: %v\n%s", err, logs)
 	}
 	return map[string]any{"ok": true}, nil
@@ -254,7 +268,10 @@ func caInstall(p caParams) (any, error) {
 // caConfigure werkt ca.json en de templates van een geïnstalleerde CA bij (bijv. nieuwe provisioners) en herstart
 // step-ca. Start hij niet, dan worden de oude bestanden teruggezet. Sleutels en certificaten blijven onaangeroerd.
 func caConfigure(p caParams) (any, error) {
-	if containerState("rzpki-ca") == "absent" {
+	if err := checkCA(p.CA); err != nil {
+		return nil, err
+	}
+	if containerState(caName(p.CA)) == "absent" {
 		return nil, fail("de intermediate CA is nog niet geïnstalleerd")
 	}
 	var cfg map[string]any
@@ -269,7 +286,7 @@ func caConfigure(p caParams) (any, error) {
 			return nil, fail("onbekend template %s", n)
 		}
 	}
-	rootPEM, err := stepRun("", "cat /home/step/certs/root_ca.crt")
+	rootPEM, err := stepRun(p.CA, "", "cat /home/step/certs/root_ca.crt")
 	if err != nil {
 		return nil, fail("root-certificaat van de CA niet gevonden")
 	}
@@ -283,34 +300,57 @@ func caConfigure(p caParams) (any, error) {
 	}
 	old := map[string]string{}
 	for path := range files {
-		if c, err := stepRun("", "cat '"+path+"' 2>/dev/null || true"); err == nil {
+		if c, err := stepRun(p.CA, "", "cat '"+path+"' 2>/dev/null || true"); err == nil {
 			old[path] = c
 		}
 	}
 	write := func(m map[string]string) error {
 		for path, content := range m {
-			if _, err := stepRun(content, "cat > '"+path+"'"); err != nil {
+			if _, err := stepRun(p.CA, content, "cat > '"+path+"'"); err != nil {
 				return err
 			}
 		}
-		_, err := stepRun("", "chmod 600 /home/step/config/ca.json")
+		_, err := stepRun(p.CA, "", "chmod 600 /home/step/config/ca.json")
 		return err
 	}
 	if err := write(files); err != nil {
 		return nil, err
 	}
-	if err := unitCtl("restart", "rzpki-ca.service"); err == nil {
-		if err = waitHealth(root, 90*time.Second); err == nil {
+	if err := unitCtl("restart", caUnit(p.CA)); err == nil {
+		if err = waitHealth(p.CA, root, 90*time.Second); err == nil {
 			return map[string]any{"ok": true}, nil
 		}
 	}
-	logs, _ := containerLogs("rzpki-ca", 30)
+	logs, _ := containerLogs(caName(p.CA), 30)
 	if old["/home/step/config/ca.json"] != "" {
 		_ = write(old)
-		_ = unitCtl("restart", "rzpki-ca.service")
-		_ = waitHealth(root, 60*time.Second)
+		_ = unitCtl("restart", caUnit(p.CA))
+		_ = waitHealth(p.CA, root, 60*time.Second)
 	}
 	return nil, fail("step-ca start niet met de nieuwe configuratie; de oude is teruggezet.\n%s", logs)
+}
+
+// caSSHInit maakt (eenmalig) de SSH-CA-sleutels voor host- en gebruikerscertificaten in het CA-volume.
+// Bestaan ze al, dan blijven ze: anders worden alle uitgegeven SSH-certificaten en vertrouwensregels ongeldig.
+func caSSHInit(p caParams) (any, error) {
+	if err := checkCA(p.CA); err != nil {
+		return nil, err
+	}
+	if containerState(caName(p.CA)) == "absent" {
+		return nil, fail("de intermediate CA is nog niet geïnstalleerd")
+	}
+	script := `set -e; cd /home/step/secrets
+for t in host user; do
+  if [ ! -s ssh_${t}_ca_key ]; then
+    step crypto keypair ssh_${t}_ca_key.pub ssh_${t}_ca_key --kty EC --crv P-256 --no-password --insecure -f >/dev/null 2>&1
+    chmod 600 ssh_${t}_ca_key; echo "nieuw: $t"
+  fi
+done`
+	out, err := stepRun(p.CA, "", script)
+	if err != nil {
+		return nil, fail("SSH-sleutels maken mislukt: %v", err)
+	}
+	return map[string]any{"ok": true, "created": strings.Count(out, "nieuw:")}, nil
 }
 
 // ------------------------------------------------------------------ intermediate opnieuw laten tekenen (root vervangen)
@@ -318,8 +358,8 @@ func caConfigure(p caParams) (any, error) {
 // met precies hetzelfde onderwerp en dezelfde publieke sleutel. Daardoor blijven alle uitgegeven certificaten geldig
 // (ze passen onder het oude én het nieuwe intermediate-certificaat) en blijven de CRL en ACME gewoon werken.
 
-func currentIntermediate() (*x509.Certificate, error) {
-	out, err := stepRun("", "cat /home/step/certs/intermediate_ca.crt")
+func currentIntermediate(slug string) (*x509.Certificate, error) {
+	out, err := stepRun(slug, "", "cat /home/step/certs/intermediate_ca.crt")
 	if err != nil {
 		return nil, fail("intermediate-certificaat van de CA niet gevonden")
 	}
@@ -327,8 +367,11 @@ func currentIntermediate() (*x509.Certificate, error) {
 }
 
 // caRecertCSR maakt een CSR met de bestaande intermediate-sleutel en hetzelfde onderwerp.
-func caRecertCSR() (any, error) {
-	cur, err := currentIntermediate()
+func caRecertCSR(p caParams) (any, error) {
+	if err := checkCA(p.CA); err != nil {
+		return nil, err
+	}
+	cur, err := currentIntermediate(p.CA)
 	if err != nil {
 		return nil, err
 	}
@@ -339,7 +382,7 @@ func caRecertCSR() (any, error) {
 	script := `set -e; read -r CN
 step certificate create "$CN" /home/step/certs/intermediate-recert.csr --csr --key /home/step/secrets/intermediate_ca_key -f >/dev/null 2>&1
 cat /home/step/certs/intermediate-recert.csr`
-	out, err := stepRun(cn+"\n", script)
+	out, err := stepRun(p.CA, cn+"\n", script)
 	if err != nil {
 		return nil, err
 	}
@@ -356,6 +399,9 @@ cat /home/step/certs/intermediate-recert.csr`
 // caRecertify installeert de nieuwe root en het opnieuw getekende intermediate-certificaat en herstart step-ca.
 // Start hij niet, dan worden de oude certificaten teruggezet.
 func caRecertify(p caParams) (any, error) {
+	if err := checkCA(p.CA); err != nil {
+		return nil, err
+	}
 	root, err := parseCert(p.RootPEM)
 	if err != nil {
 		return nil, fail("root: %v", err)
@@ -367,7 +413,7 @@ func caRecertify(p caParams) (any, error) {
 	if err := ica.CheckSignatureFrom(root); err != nil {
 		return nil, fail("intermediate is niet door deze root ondertekend")
 	}
-	cur, err := currentIntermediate()
+	cur, err := currentIntermediate(p.CA)
 	if err != nil {
 		return nil, err
 	}
@@ -381,18 +427,18 @@ func caRecertify(p caParams) (any, error) {
 	certs := map[string]string{"/home/step/certs/root_ca.crt": p.RootPEM, "/home/step/certs/intermediate_ca.crt": p.IntermediatePEM}
 	old := map[string]string{}
 	for path := range certs {
-		c, err := stepRun("", "cat '"+path+"'")
+		c, err := stepRun(p.CA, "", "cat '"+path+"'")
 		if err != nil {
 			return nil, fail("%s niet gevonden", path)
 		}
 		old[path] = c
-		if _, err := stepRun(c, "cat > '"+path+".vorige-"+ts+"'"); err != nil {
+		if _, err := stepRun(p.CA, c, "cat > '"+path+".vorige-"+ts+"'"); err != nil {
 			return nil, err
 		}
 	}
 	write := func(m map[string]string) error {
 		for path, content := range m {
-			if _, err := stepRun(content, "cat > '"+path+"'"); err != nil {
+			if _, err := stepRun(p.CA, content, "cat > '"+path+"'"); err != nil {
 				return err
 			}
 		}
@@ -402,16 +448,16 @@ func caRecertify(p caParams) (any, error) {
 		_ = write(old)
 		return nil, err
 	}
-	if err := unitCtl("restart", "rzpki-ca.service"); err == nil {
-		if err = waitHealth(root, 90*time.Second); err == nil {
+	if err := unitCtl("restart", caUnit(p.CA)); err == nil {
+		if err = waitHealth(p.CA, root, 90*time.Second); err == nil {
 			return map[string]any{"ok": true}, nil
 		}
 	}
-	logs, _ := containerLogs("rzpki-ca", 30)
+	logs, _ := containerLogs(caName(p.CA), 30)
 	_ = write(old)
-	_ = unitCtl("restart", "rzpki-ca.service")
+	_ = unitCtl("restart", caUnit(p.CA))
 	if prev, err := parseCert(old["/home/step/certs/root_ca.crt"]); err == nil {
-		_ = waitHealth(prev, 60*time.Second)
+		_ = waitHealth(p.CA, prev, 60*time.Second)
 	}
 	return nil, fail("step-ca start niet met de nieuwe root; de oude certificaten zijn teruggezet.\n%s", logs)
 }
@@ -424,7 +470,8 @@ func publicKeyEqual(a, b any) bool {
 	return false
 }
 
-func waitHealth(root *x509.Certificate, d time.Duration) error {
+func waitHealth(slug string, root *x509.Certificate, d time.Duration) error {
+	port := caPortOf(slug)
 	pool := x509.NewCertPool()
 	pool.AddCert(root)
 	cl := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{
@@ -432,7 +479,7 @@ func waitHealth(root *x509.Certificate, d time.Duration) error {
 	end := time.Now().Add(d)
 	var last error
 	for time.Now().Before(end) {
-		r, err := cl.Get("https://127.0.0.1:" + caPort + "/health")
+		r, err := cl.Get("https://127.0.0.1:" + port + "/health")
 		if err == nil {
 			r.Body.Close()
 			if r.StatusCode == 200 {
@@ -450,22 +497,29 @@ func waitHealth(root *x509.Certificate, d time.Duration) error {
 // ------------------------------------------------------------------ service control (alleen de intermediate;
 // de root gaat via root/start en root/stop vanwege de versleuteling)
 func control(name, action string) (any, error) {
+	slug := ""
 	if name != "ca" {
-		return nil, fail("de root zet je aan/uit via root/start en root/stop")
+		var ok bool
+		if slug, ok = strings.CutPrefix(name, "ca-"); !ok || checkCA(slug) != nil {
+			return nil, fail("de root zet je aan/uit via root/start en root/stop")
+		}
 	}
 	if action != "start" && action != "stop" && action != "restart" {
 		return nil, fail("onbekende actie")
 	}
-	if err := unitCtl(action, "rzpki-ca.service"); err != nil {
+	if err := unitCtl(action, caUnit(slug)); err != nil {
 		return nil, err
 	}
-	return map[string]any{"state": containerState("rzpki-ca")}, nil
+	return map[string]any{"state": containerState(caName(slug))}, nil
 }
 
 func status() (any, error) {
 	st := map[string]string{}
-	for _, c := range []string{"rzpki-db", "rzpki-portal", "rzpki-root", "rzpki-ca"} {
+	for _, c := range []string{"rzpki-db", "rzpki-portal", "rzpki-root"} {
 		st[c] = containerState(c)
+	}
+	for _, s := range allCAs() {
+		st[caName(s)] = containerState(caName(s))
 	}
 	return map[string]any{"containers": st, "root": rootStatus(), "time": time.Now().UTC()}, nil
 }
@@ -473,7 +527,7 @@ func status() (any, error) {
 var logNames = map[string]bool{"rzpki-ca": true, "rzpki-root": true, "rzpki-db": true, "rzpki-portal": true}
 
 func logs(name string, lines int) (any, error) {
-	if !logNames[name] {
+	if slug, ok := strings.CutPrefix(name, "rzpki-ca-"); !logNames[name] && !(ok && checkCA(slug) == nil) {
 		return nil, fail("onbekende container")
 	}
 	if lines <= 0 || lines > 1000 {
@@ -534,7 +588,7 @@ func handle(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, res)
 		return
 	}
-	readOnly := path == "status" || path == "root/pending-key" || strings.HasPrefix(path, "jobs/") || strings.HasPrefix(path, "logs/") ||
+	readOnly := path == "status" || path == "ca/list" || path == "root/pending-key" || strings.HasPrefix(path, "jobs/") || strings.HasPrefix(path, "logs/") ||
 		path == "backup/key" || path == "backup/list" || path == "backup/check" || path == "ops/status" || path == "ops/request" ||
 		strings.HasPrefix(path, "scan/")
 	isJob := path == "root/start" || path == "root/stop" || path == "backup/restore"
@@ -593,7 +647,11 @@ func handle(w http.ResponseWriter, r *http.Request) {
 			res, err = caInstall(c)
 		}
 	case path == "ca/recert-csr":
-		res, err = caRecertCSR()
+		var c caParams
+		_ = decode(&c) // zonder body of met [] = standaard-CA
+		res, err = caRecertCSR(c)
+	case path == "ca/list":
+		res, err = caList()
 	case path == "ca/recertify":
 		var c caParams
 		if err = decode(&c); err == nil {
@@ -608,6 +666,10 @@ func handle(w http.ResponseWriter, r *http.Request) {
 		if err = decode(&c); err == nil {
 			res, err = caConfigure(c)
 		}
+	case path == "ca/ssh-init":
+		var c caParams
+		_ = decode(&c)
+		res, err = caSSHInit(c)
 	case strings.HasPrefix(path, "control/"):
 		parts := strings.Split(path, "/")
 		if len(parts) == 3 && r.Method == http.MethodPost {

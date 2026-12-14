@@ -87,6 +87,27 @@ $hints = ['fqdn' => 'Maak in AdGuard een DNS-rewrite naar deze server. Wordt de 
   <?php endif; ?>
   <div class="actions"><button class="primary">Opslaan</button></div>
 </div>
+<div class="card" id="pushover"><h2>Pushover (pushmeldingen)</h2>
+  <p class="mute">Meldingen op je telefoon via <a href="https://pushover.net" target="_blank" rel="noopener">Pushover</a>, naast de mail. Maak in Pushover een
+    applicatie aan (Your Applications → Create an Application) voor het API-token; de gebruikerssleutel staat op je dashboard. Een groepssleutel kan ook.</p>
+  <div class="row">
+    <div><label>API-token (applicatie)</label><input type="password" name="po_token" autocomplete="new-password" maxlength="30" placeholder="<?= $s['po_token'] !== '' ? '•••••••• (opgeslagen)' : '30 letters en cijfers' ?>">
+      <div class="hint">Leeg laten = huidige houden. Versleuteld opgeslagen.<?php if ($s['po_token'] !== ''): ?> <label class="check inl"><input type="checkbox" name="po_token_clear"> wissen</label><?php endif; ?></div></div>
+    <div><label>Gebruikers- of groepssleutel</label><input type="password" name="po_user" autocomplete="new-password" maxlength="30" placeholder="<?= $s['po_user'] !== '' ? '•••••••• (opgeslagen)' : '30 letters en cijfers' ?>">
+      <div class="hint">Leeg laten = huidige houden.<?php if ($s['po_user'] !== ''): ?> <label class="check inl"><input type="checkbox" name="po_user_clear"> wissen</label><?php endif; ?></div></div>
+    <div><label>Apparaat <span class="hint">optioneel</span></label><input type="text" name="po_device" value="<?= e($old['po_device'] ?? $s['po_device']) ?>" placeholder="iphone">
+      <div class="hint">Leeg = al je apparaten.</div></div>
+  </div>
+  <h3>Welke meldingen</h3>
+  <?php foreach (Pushover::KINDS as $k => [, $prio]): ?>
+  <label class="check"><input type="checkbox" name="po_<?= $k ?>" <?= $s['po_' . $k] === '1' ? 'checked' : '' ?>> <?= e(Mailer::NOTIFY[$k]) ?><?= $prio > 0 ? ' <span class="pill p-warn">hoge prioriteit</span>' : ($prio < 0 ? ' <span class="pill p-mute">stil</span>' : '') ?></label>
+  <?php endforeach; ?>
+  <p class="hint">Pushover gaat naar één ontvanger (jij als beheerder), ook als de mail uit staat. Het portal heeft daarvoor uitgaand verkeer naar api.pushover.net nodig.</p>
+  <?php if ($s['po_last_error'] !== ''): ?><p class="small err-c">Laatste fout: <?= e($s['po_last_error']) ?></p><?php endif; ?>
+  <div class="actions"><button formaction="/settings/pushtest" formnovalidate>Testmelding sturen</button> <button class="primary">Opslaan</button></div>
+  <?php if ($pushTest): ?><div class="flash <?= $pushTest['ok'] ? 'ok' : 'err' ?>" id="push-result">
+    <?= $pushTest['ok'] ? '<strong>Verstuurd.</strong> Pushover heeft de testmelding aangenomen.' : '<strong>Mislukt.</strong> ' . e($pushTest['error']) ?></div><?php endif; ?>
+</div>
 <div class="card" id="ha"><h2>Home Assistant</h2>
   <p class="mute">Stuurt elke 5 minuten de status van <?= e(Brand::NAME) ?> naar Home Assistant als sensoren: certificaten die bijna verlopen, de root-CRL, of de CA draait, problemen op het netwerk, de laatste backup en updates. In Home Assistant hoef je niets in te stellen.</p>
   <label class="check"><input type="checkbox" name="ha_enabled" <?= ($old['ha_enabled'] ?? $s['ha_enabled']) === '1' ? 'checked' : '' ?>> Koppeling aan</label>

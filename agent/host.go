@@ -40,12 +40,13 @@ var (
 	}
 
 	// stepRun draait een shell-script in een tijdelijke step-ca-container met het CA-volume.
-	stepRun = func(stdin string, shell string) (string, error) {
-		return run(stdin, "podman", "run", "--rm", "-i", "--network=none", "-v", "rzpki-ca:/home/step:Z",
+	// slug: "" = standaard-CA (volume rzpki-ca), anders het volume van die extra intermediate.
+	stepRun = func(slug, stdin string, shell string) (string, error) {
+		return run(stdin, "podman", "run", "--rm", "-i", "--network=none", "-v", caName(slug)+":/home/step:Z",
 			"--entrypoint", "/bin/sh", stepImage, "-c", shell)
 	}
 
-	createCAVolume = func() { _, _ = run("", "podman", "volume", "create", "--ignore", "rzpki-ca") }
+	createCAVolume = func(slug string) { _, _ = run("", "podman", "volume", "create", "--ignore", caName(slug)) }
 
 	containerLogs = func(name string, lines int) (string, error) {
 		out, err := run("", "podman", "logs", "--tail", strconv.Itoa(lines), name)

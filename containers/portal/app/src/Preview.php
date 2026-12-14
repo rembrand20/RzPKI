@@ -107,9 +107,10 @@ final class Preview
         $days = $days ?: (int)$t['days'];
         $issuer = '';
         $cut = false;
-        if (App::setting('ica_installed') === '1' && App::setting('ica_pem') !== '') {
+        $icaPem = (string)(Cas::get(Cas::forTemplate($t))['cert_pem'] ?? '');
+        if (App::setting('ica_installed') === '1' && $icaPem !== '') {
             try {
-                $ica = Crypto::certInfo(App::setting('ica_pem'));
+                $ica = Crypto::certInfo($icaPem);
                 $issuer = $ica['cn'];
                 $left = (int)floor(($ica['not_after'] - time()) / 86400) - 1;
                 if ($days > $left) {

@@ -50,7 +50,7 @@ final class Bundle
     public static function files(string $name, string $certPem, ?string $keyPem, string $password, array $o): array
     {
         $cert = Crypto::cleanPem($certPem);
-        $ica = Crypto::cleanPem((string)Pki::publicFile('intermediate.crt.pem'));
+        $ica = Crypto::cleanPem(Cas::issuerOf($cert));
         $root = Crypto::cleanPem((string)Pki::publicFile('root.crt.pem'));
         $sel = array_filter(['crt' => $o['crt'] ? $cert : null, 'ica' => $o['ica'] ? $ica : null, 'root' => $o['root'] ? $root : null]);
         $label = ['crt' => $name, 'ica' => 'intermediate-ca', 'root' => 'root-ca'];

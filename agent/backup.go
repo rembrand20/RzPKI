@@ -142,15 +142,43 @@ func listFiles(dir string, ok func(string) bool) []string {
 
 var stateFileRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 
+// extra intermediates (zie cas.go): eigen database, volume en quadlet
+var (
+	bkExtraDB  = regexp.MustCompile(`^stepca_[a-z][a-z0-9]{1,15}$`)
+	bkExtraVol = regexp.MustCompile(`^rzpki-ca-[a-z][a-z0-9]{1,15}$`)
+)
+
+func bkDBOk(n string) bool  { return contains(bkDBs, n) || bkExtraDB.MatchString(n) }
+func bkVolOk(n string) bool { return contains(bkVolumes, n) || bkExtraVol.MatchString(n) }
+func bkQuadletOk(n string) bool {
+	return bkQuadlet[n] || bkExtraVol.MatchString(strings.TrimSuffix(n, ".container")) && strings.HasSuffix(n, ".container")
+}
+
+// caDBs: databases van alle CA's (standaard + extra).
+func caDBs() []string {
+	var d []string
+	for _, s := range allCAs() {
+		d = append(d, caDB(s))
+	}
+	return d
+}
+
 func backupEntries(typ string) []string {
 	var e []string
 	for _, db := range bkDBs {
 		e = append(e, "db/"+db+".sql")
 	}
+	for _, s := range allCAs()[1:] {
+		e = append(e, "db/"+caDB(s)+".sql")
+	}
 	if typ != "full" {
 		return e
 	}
-	for _, v := range bkVolumes {
+	vols := append([]string{}, bkVolumes...)
+	for _, s := range allCAs()[1:] {
+		vols = append(vols, caName(s))
+	}
+	for _, v := range vols {
 		if volumeExists(v) {
 			e = append(e, "vol/"+v+".tar")
 		}
@@ -158,7 +186,7 @@ func backupEntries(typ string) []string {
 	for _, f := range listFiles(cfgDir, func(n string) bool { return bkCfg[n] }) {
 		e = append(e, "cfg/"+f)
 	}
-	for _, f := range listFiles(quadletDir, func(n string) bool { return bkQuadlet[n] }) {
+	for _, f := range listFiles(quadletDir, bkQuadletOk) {
 		e = append(e, "quadlet/"+f)
 	}
 	for _, f := range listFiles(stateDir, func(n string) bool {
@@ -271,8 +299,11 @@ func countRows(db, table string) int {
 	return n
 }
 
-func existingMergeTables() []string {
-	out, err := dbQuery("SELECT table_name FROM information_schema.tables WHERE table_schema = 'stepca'")
+func existingMergeTables(db string) []string {
+	if !bkDBOk(db) {
+		return nil
+	}
+	out, err := dbQuery("SELECT table_name FROM information_schema.tables WHERE table_schema = '" + db + "'")
 	if err != nil {
 		return nil
 	}
@@ -354,13 +385,16 @@ func backupRestore(path string, priv *bkPriv, o restoreOpts, step func(int)) (st
 		}
 	}
 	var merge bytes.Buffer
-	tables := []string{}
 	if o.Keep {
-		tables = existingMergeTables()
-		if len(tables) > 0 {
-			merge.WriteString("USE `stepca`;\n")
-			if err := dbDumpRows("stepca", tables, &merge); err != nil {
-				return "", fail("huidige intrekkingen bewaren mislukt, er is niets veranderd: %v", err)
+		for _, db := range caDBs() {
+			if _, ok := sizes["db/"+db+".sql"]; !ok {
+				continue // deze CA zit niet in de backup; zijn database blijft gewoon staan
+			}
+			if tables := existingMergeTables(db); len(tables) > 0 {
+				merge.WriteString("USE `" + db + "`;\n")
+				if err := dbDumpRows(db, tables, &merge); err != nil {
+					return "", fail("huidige intrekkingen bewaren mislukt, er is niets veranderd: %v", err)
+				}
 			}
 		}
 	}
@@ -368,8 +402,11 @@ func backupRestore(path string, priv *bkPriv, o restoreOpts, step func(int)) (st
 	// 3. stoppen
 	step(2)
 	full := o.Type == "full"
-	caWas := containerState("rzpki-ca")
-	_ = unitCtl("stop", "rzpki-ca.service")
+	caWas := map[string]string{}
+	for _, c := range allCAs() {
+		caWas[c] = containerState(caName(c))
+		_ = unitCtl("stop", caUnit(c))
+	}
 	if full {
 		if rootRunning() {
 			_ = stopRootContainer()
@@ -399,9 +436,9 @@ func backupRestore(path string, priv *bkPriv, o restoreOpts, step func(int)) (st
 			continue
 		}
 		switch {
-		case kind == "db" && contains(bkDBs, strings.TrimSuffix(n, ".sql")):
+		case kind == "db" && bkDBOk(strings.TrimSuffix(n, ".sql")):
 			err = dbLoad(er)
-		case kind == "vol" && contains(bkVolumes, strings.TrimSuffix(n, ".tar")):
+		case kind == "vol" && bkVolOk(strings.TrimSuffix(n, ".tar")):
 			err = volumeReplace(strings.TrimSuffix(n, ".tar"), er)
 		case kind == "cfg" && bkCfg[n]:
 			var b []byte
@@ -409,7 +446,7 @@ func backupRestore(path string, priv *bkPriv, o restoreOpts, step func(int)) (st
 				envs[n] = string(b)
 				err = writeFile(filepath.Join(cfgDir, n), string(b), 0o600)
 			}
-		case kind == "quadlet" && bkQuadlet[n]:
+		case kind == "quadlet" && bkQuadletOk(n):
 			var b []byte
 			if b, err = io.ReadAll(io.LimitReader(er, 1<<20)); err == nil {
 				err = writeFile(filepath.Join(quadletDir, n), string(b), 0o644)
@@ -445,15 +482,27 @@ func backupRestore(path string, priv *bkPriv, o restoreOpts, step func(int)) (st
 			}
 		}
 	}
-	if merge.Len() > 0 {
-		before := map[string]int{}
-		for _, t := range []string{"x509_certs", "revoked_x509_certs"} {
-			before[t] = countRows("stepca", t)
+	// rechten op de databases van extra intermediates (die staan niet in elke dump)
+	for _, c := range allCAs()[1:] {
+		if err := ensureCADB(c); err != nil {
+			msg = append(msg, err.Error())
 		}
+	}
+	if merge.Len() > 0 {
+		count := func() (int, int) {
+			c, r := 0, 0
+			for _, db := range caDBs() {
+				c += max(countRows(db, "x509_certs"), 0)
+				r += max(countRows(db, "revoked_x509_certs"), 0)
+			}
+			return c, r
+		}
+		bc, br := count()
 		if err := dbLoad(&merge); err != nil {
 			return "", fail("intrekkingen samenvoegen mislukt: %v (vangnet: %s)", err, orNone(safety))
 		}
-		nc, nr := countRows("stepca", "x509_certs")-before["x509_certs"], countRows("stepca", "revoked_x509_certs")-before["revoked_x509_certs"]
+		ac, ar := count()
+		nc, nr := ac-bc, ar-br
 		if nc > 0 || nr > 0 {
 			msg = append(msg, fmt.Sprintf("%d certificaat/certificaten en %d intrekking(en) van na de backup behouden", max(nc, 0), max(nr, 0)))
 		}
@@ -467,9 +516,11 @@ func backupRestore(path string, priv *bkPriv, o restoreOpts, step func(int)) (st
 			msg = append(msg, "portal starten mislukt: "+err.Error())
 		}
 	}
-	if _, err := os.Stat(filepath.Join(quadletDir, "rzpki-ca.container")); err == nil && (full || caWas == "running") {
-		if err := unitCtl("start", "rzpki-ca.service"); err != nil {
-			msg = append(msg, "intermediate CA starten mislukt: "+err.Error())
+	for _, c := range allCAs() { // na een volledig herstel staat het teruggezette register er al
+		if _, err := os.Stat(filepath.Join(quadletDir, caName(c)+".container")); err == nil && (full || caWas[c] == "running") {
+			if err := unitCtl("start", caUnit(c)); err != nil {
+				msg = append(msg, "intermediate CA "+caName(c)+" starten mislukt: "+err.Error())
+			}
 		}
 	}
 	if safety != "" {

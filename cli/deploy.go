@@ -560,6 +560,7 @@ func deployRun(args []string) error {
 	if err != nil {
 		return err
 	}
+	syncRoot(cfg)
 	unlock, err := lockState()
 	if err != nil {
 		return err
@@ -815,12 +816,12 @@ func runOne(c *client, cfg *config, d *deployment, verbose, force bool) int {
 	if changed || cfgChanged {
 		wait = 90 * time.Second
 	}
-	res, err := verifyServed(target, d.CN, d.Serial, cfg.Root, wait)
+	res, err := verifyServed(target, d.CN, d.Serial, cfg.trustPEM(), wait)
 	if err != nil && !(changed || cfgChanged) && d.Container != "" && d.Serial != "" && strings.Contains(err.Error(), "ander certificaat") {
 		// draait nog met een oud certificaat (bijv. handmatig teruggezet): één keer herstarten
 		logf("serveert een ander certificaat; herstarten")
 		if _, rerr := e.out("restart", d.Container); rerr == nil {
-			res, err = verifyServed(target, d.CN, d.Serial, cfg.Root, 90*time.Second)
+			res, err = verifyServed(target, d.CN, d.Serial, cfg.trustPEM(), 90*time.Second)
 		}
 	}
 	if err != nil {

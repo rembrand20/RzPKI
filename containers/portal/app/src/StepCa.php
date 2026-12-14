@@ -19,6 +19,8 @@ final class StepCa
     ];
     /** Eén provisioner voor alle certificaattemplates (eigenschappen komen uit het token). */
     public const TPL = ['name' => 'portal-templates', 'tpl' => 'tpl.tpl'];
+    /** Provisioner voor SSH-certificaten (gebruiker en host); alleen als de SSH-CA aan staat. */
+    public const SSH = ['name' => 'portal-ssh'];
     /** Versie van ca.json/templates; hoger = het portal werkt de CA bij (Pki::ensureCaConfig). */
     public const CONFIG_V = 2;
 
@@ -101,7 +103,7 @@ final class StepCa
         $now = time();
         $hdr = ['alg' => 'ES256', 'kid' => $jwk['kid'], 'typ' => 'JWT'];
         $claims = $extra + [
-            'iss' => $kind === 'tpl' ? self::TPL['name'] : self::PROVISIONERS[$kind]['name'],
+            'iss' => match ($kind) { 'tpl' => self::TPL['name'], 'ssh' => self::SSH['name'], default => self::PROVISIONERS[$kind]['name'] },
             'sub' => $subject,
             'aud' => rtrim($this->url, '/') . $path,
             'iat' => $now, 'nbf' => $now - 30, 'exp' => $now + 300,
@@ -168,6 +170,42 @@ final class StepCa
         return ['crt' => $j['crt'] ?? '', 'chain' => $j['certChain'] ?? [$j['crt'] ?? '', $j['ca'] ?? '']];
     }
 
+    /**
+     * SSH-certificaat laten tekenen. $pubWire = de base64 uit een authorized_keys-regel; $valid = duur ("16h").
+     * Geeft de base64 van het certificaat (zonder type ervoor).
+     */
+    public function signSsh(string $pubWire, string $certType, string $keyId, array $principals, string $valid): string
+    {
+        $ssh = ['certType' => $certType, 'keyID' => $keyId, 'principals' => array_values($principals), 'validAfter' => '', 'validBefore' => $valid];
+        $token = $this->token('ssh', $keyId, [], '/1.0/ssh/sign', ['step' => ['ssh' => $ssh]]);
+        $j = $this->call('/1.0/ssh/sign', ['publicKey' => $pubWire, 'ott' => $token] + $ssh);
+        return (string)($j['crt'] ?? throw new \RuntimeException('Geen SSH-certificaat ontvangen'));
+    }
+
+    /** Publieke SSH-CA-sleutels van step-ca (authorized_keys-formaat). */
+    public function sshRoots(): array
+    {
+        $ch = curl_init(rtrim($this->url, '/') . '/1.0/ssh/roots');
+        curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_CAINFO => $this->rootPemFile, CURLOPT_TIMEOUT => 15]);
+        $res = curl_exec($ch);
+        curl_close($ch);
+        $j = json_decode((string)$res, true) ?: [];
+        return ['user' => self::authorizedKey((string)($j['userKey'][0] ?? '')),
+            'host' => self::authorizedKey((string)($j['hostKey'][0] ?? ''))];
+    }
+
+    /** step-ca geeft alleen base64 (wire-formaat); maak er een authorized_keys-regel van ("type base64"). */
+    public static function authorizedKey(string $k): string
+    {
+        $k = trim($k);
+        if ($k === '' || str_contains($k, ' ')) return $k;
+        $w = base64_decode($k, true);
+        if ($w === false || strlen($w) < 4) return '';
+        $n = unpack('N', substr($w, 0, 4))[1];
+        $type = substr($w, 4, $n);
+        return preg_match('/^[a-z0-9@.-]+$/', $type) ? "$type $k" : '';
+    }
+
     /** Passieve intrekking. $serialDec = decimaal serienummer (zoals step-ca het opslaat). */
     public function revoke(string $serialDec, int $reasonCode, string $reason): void
     {
@@ -232,9 +270,11 @@ TPL,
     /**
      * Volledige ca.json. Het DB-wachtwoord vult de agent in (placeholder).
      * $jwks = ['web' => jwk, 'client' => jwk, 'code' => jwk]
+     * $slug: '' voor de standaard-intermediate, anders een extra intermediate (eigen container en database).
      */
-    public static function caJson(array $s, array $jwks): array
+    public static function caJson(array $s, array $jwks, string $slug = ''): array
     {
+        $name = $slug === '' ? 'rzpki-ca' : "rzpki-ca-$slug";
         $dur = fn(int $days) => ($days * 24) . 'h';
         $claims = fn(int $days) => [
             'minTLSCertDuration' => '5m', 'maxTLSCertDuration' => $dur($days), 'defaultTLSCertDuration' => $dur($days),
@@ -262,16 +302,27 @@ TPL,
                 'options' => ['x509' => ['templateFile' => '/home/step/templates/' . self::TPL['tpl']]],
             ];
         }
-        return [
+        if (isset($jwks['ssh']) && ($s['ssh_enabled'] ?? '0') === '1') {
+            $h = fn(int $hours) => max(1, $hours) . 'h';
+            $prov[] = [
+                'type' => 'JWK', 'name' => self::SSH['name'], 'key' => $jwks['ssh'],
+                'claims' => ['enableSSHCA' => true,
+                    'minUserSSHCertDuration' => '5m', 'maxUserSSHCertDuration' => $h((int)($s['ssh_user_max_hours'] ?? 168)),
+                    'defaultUserSSHCertDuration' => $h((int)($s['ssh_user_hours'] ?? 16)),
+                    'minHostSSHCertDuration' => '5m', 'maxHostSSHCertDuration' => $h(24 * (int)($s['ssh_host_max_days'] ?? 1825)),
+                    'defaultHostSSHCertDuration' => $h(24 * (int)($s['ssh_host_days'] ?? 365))],
+            ];
+        }
+        $cfg = [
             'root' => '/home/step/certs/root_ca.crt',
             'crt' => '/home/step/certs/intermediate_ca.crt',
             'key' => '/home/step/secrets/intermediate_ca_key',
             'address' => ':9000',
             'insecureAddress' => '',
-            'dnsNames' => array_values(array_unique([$s['fqdn'], 'rzpki-ca', 'localhost'])),
+            'dnsNames' => array_values(array_unique([$s['fqdn'], $name, 'localhost'])),
             'logger' => ['format' => 'text'],
             'db' => ['type' => 'mysql', 'dataSource' => 'stepca:${STEPCA_DB_PASSWORD}@tcp(rzpki-db:3306)/',
-                     'database' => 'stepca'],
+                     'database' => $slug === '' ? 'stepca' : "stepca_$slug"],
             'crl' => ['enabled' => true, 'generateOnRevoke' => true, 'cacheDuration' => '24h0m0s',
                       'renewPeriod' => '16h0m0s'],
             'authority' => ['provisioners' => $prov, 'backdate' => '1m0s'],
@@ -280,5 +331,9 @@ TPL,
                 'TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384', 'TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256'],
                 'minVersion' => 1.2, 'maxVersion' => 1.3, 'renegotiation' => false],
         ];
+        if (isset($jwks['ssh']) && ($s['ssh_enabled'] ?? '0') === '1') {
+            $cfg['ssh'] = ['hostKey' => '/home/step/secrets/ssh_host_ca_key', 'userKey' => '/home/step/secrets/ssh_user_ca_key'];
+        }
+        return $cfg;
     }
 }

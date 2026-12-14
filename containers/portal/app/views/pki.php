@@ -85,6 +85,11 @@ $rootOk = $s['root_installed'] === '1'; $icaOk = $s['ica_installed'] === '1'; ?>
       <p class="small mute"><?= $open ? 'De root staat aan.' : 'De root wordt hiervoor kort geopend en daarna weer versleuteld en uitgezet.' ?></p>
     </details>
     <?php endif; ?>
+    <details><summary>Passphrase opsplitsen (Shamir)</summary>
+      <p class="small">Verdeel de root-passphrase in delen, bijv. 2 van 3: geef ze aan verschillende mensen of bewaar ze op verschillende plekken.
+        Met 2 delen kun je de root gebruiken; met 1 deel weet niemand iets. Niets wordt opgeslagen.</p>
+      <a class="btn" href="/pki/shamir">Delen maken of controleren…</a>
+    </details>
     <?php if ($icaOk && $s['root_replace'] === '' && $s['root_prev_pem'] === '' && !$needsVerify): ?>
     <details><summary>Passphrase kwijt? Root vervangen</summary>
       <p class="small">Zonder passphrase kan de root niet meer gebruikt worden: geen root-CRL vernieuwen en geen intermediate tekenen.
@@ -129,6 +134,74 @@ $rootOk = $s['root_installed'] === '1'; $icaOk = $s['ica_installed'] === '1'; ?>
     </div>
   <?php endif; ?>
 </div>
+
+<?php if ($rootOk && $icaOk): $cas = Cas::all(); $f = $_SESSION['ca_form'] ?? []; unset($_SESSION['ca_form']);
+  $rootLeft = (int)floor((Crypto::certInfo($s['root_pem'])['not_after'] - time()) / 86400) - 1;
+  $rootOpen = !empty($root['running']) && !empty($root['vault']['plain']); ?>
+<div class="card" id="intermediates">
+  <h2>Intermediates</h2>
+  <p class="small mute">Meerdere intermediates naast elkaar, elk met een eigen step-ca, ACME-adres en CRL. Met <b>name constraints</b>
+    mag een intermediate alleen certificaten tekenen voor de domeinen en netwerken die je opgeeft; daarbuiten weigeren browsers ze,
+    ook als de sleutel ooit uitlekt. In een template kies je welk intermediate tekent.</p>
+  <div class="tbl"><table><thead><tr><th>Naam</th><th>Mag tekenen voor</th><th>Geldig tot</th><th>ACME-directory</th><th>Status</th><th></th></tr></thead><tbody>
+  <?php foreach ($cas as $slug => $ca): $st2 = $c[$ca['container']] ?? 'absent'; ?>
+    <tr id="ca-<?= e($slug ?: 'standaard') ?>">
+      <td><b><?= e($ca['name']) ?></b><?= $slug === '' ? ' <span class="pill">standaard</span>' : ' <span class="mono small mute nowrap">' . e($slug) . '</span>' ?></td>
+      <td class="small"><?= e(Cas::ncText($ca)) ?></td>
+      <td class="small"><?= $ca['info'] ? fmt_ts($ca['info']['not_after'], false) : '—' ?></td>
+      <td class="mono small"><?= $ca['state'] === 'active' ? e($ca['acme']) : '' ?></td>
+      <td><?php if ($ca['state'] === 'active'): ?><?= status_pill($st2) ?>
+        <?php else: [$l, $cls] = Cas::STATE[$ca['state']] ?? [$ca['state'], 'p-warn']; ?><span class="pill <?= $cls ?>" title="<?= e((string)$ca['error']) ?>"><?= e($l) ?></span><?php endif; ?></td>
+      <td class="nowrap"><?php if ($ca['state'] === 'active'): ?>
+        <a class="btn sm" href="/ca/<?= e($ca['file']) ?>.crt">.crt</a>
+        <?php if ($slug !== ''): ?>
+          <?php foreach ($st2 === 'running' ? ['restart' => 'Herstarten', 'stop' => 'Stoppen'] : ['start' => 'Starten'] as $a => $l): ?>
+            <form method="post" action="/pki/control/<?= e($ca['container'] === 'rzpki-ca' ? 'ca' : 'ca-' . $slug) ?>/<?= $a ?>" class="inline"><?= csrf_field() ?><button class="sm<?= $a === 'stop' ? ' danger' : '' ?>"><?= $l ?></button></form>
+          <?php endforeach; ?>
+          <?php if ($st2 !== 'absent'): ?><a class="small" href="/pki/logs/<?= e($ca['container']) ?>">logs</a><?php endif; ?>
+        <?php endif; ?>
+      <?php else: ?>
+        <form method="post" action="/pki/ca/<?= e($slug) ?>/forget" class="inline"><?= csrf_field() ?><button class="sm">Uit de lijst</button></form>
+      <?php endif; ?></td>
+    </tr>
+    <?php if ($ca['state'] === 'error' && $ca['error']): ?><tr><td colspan="6" class="small err-text">Fout: <?= e((string)$ca['error']) ?> — probeer opnieuw met dezelfde korte naam.</td></tr><?php endif; ?>
+  <?php endforeach; ?>
+  </tbody></table></div>
+  <div class="actions"><button type="button" class="primary" data-open-dialog="ca-dialog">Intermediate uitrollen</button></div>
+</div>
+
+<dialog id="ca-dialog" class="modal"<?= isset($_GET['uitrollen']) ? ' data-open' : '' ?>>
+  <form method="post" action="/pki/ca/deploy" enctype="multipart/form-data"><?= csrf_field() ?>
+    <h2>Intermediate uitrollen</h2>
+    <p class="small mute">Maakt een nieuwe step-ca met een eigen sleutel. De <b>offline root gaat even aan</b> om hem te tekenen en daarna weer uit.</p>
+    <div class="row">
+      <div><label>Naam <span class="hint">komt in het certificaat (CN)</span></label><input type="text" name="name" required maxlength="64" placeholder="Lab Issuing CA" value="<?= e($f['name'] ?? '') ?>"></div>
+      <div><label>Korte naam <span class="hint">a-z, 0-9 · voor container en adressen</span></label><input type="text" name="slug" required pattern="[a-z][a-z0-9]{1,15}" maxlength="16" placeholder="lab" value="<?= e($f['slug'] ?? '') ?>"></div>
+    </div>
+    <div class="row">
+      <div><label>Sleuteltype</label><select name="key_type"><?php foreach (['ec256' => 'ECDSA P-256 (aanbevolen)', 'ec384' => 'ECDSA P-384', 'rsa3072' => 'RSA 3072', 'rsa4096' => 'RSA 4096'] as $k => $l): ?>
+        <option value="<?= $k ?>"<?= ($f['key_type'] ?? 'ec256') === $k ? ' selected' : '' ?>><?= $l ?></option><?php endforeach; ?></select></div>
+      <div><label>Geldigheid (dagen) <span class="hint">max. <?= $rootLeft ?> (de root)</span></label><input type="number" name="days" min="30" max="<?= $rootLeft ?>" required value="<?= e($f['days'] ?? (string)min(1825, $rootLeft)) ?>"></div>
+    </div>
+    <h3>Name constraints</h3>
+    <label>Toegestane domeinen <span class="hint">inclusief subdomeinen · komma of nieuwe regel</span></label>
+    <textarea name="dns" rows="2" placeholder="lab.thuis.lan, iot.thuis.lan"><?= e($f['dns'] ?? '') ?></textarea>
+    <label>Toegestane netwerken <span class="hint">voor IP-adressen in certificaten · CIDR</span></label>
+    <textarea name="ips" rows="2" placeholder="192.168.20.0/24"><?= e($f['ips'] ?? '') ?></textarea>
+    <label>Uitgesloten domeinen <span class="hint">optioneel · ook als ze onder een toegestaan domein vallen</span></label>
+    <textarea name="excl" rows="1" placeholder="pki.lab.thuis.lan"><?= e($f['excl'] ?? '') ?></textarea>
+    <label>ACME-hostnaam <span class="hint">optioneel · standaard ca-&lt;korte naam&gt;.&lt;eerste domein&gt; · moet binnen de domeinen vallen; zet hem in de DNS op dit server-adres</span></label>
+    <input type="text" name="acme_host" placeholder="ca-lab.lab.thuis.lan" value="<?= e($f['acme_host'] ?? '') ?>">
+    <label class="check"><input type="checkbox" name="no_constraints"<?= !empty($f['no_constraints']) ? ' checked' : '' ?>> Geen beperking (mag voor alle namen tekenen) — niet aanbevolen</label>
+    <p class="small mute">Geef je alleen domeinen op, dan mag het intermediate geen IP-adressen tekenen.</p>
+    <h3>Root openen</h3>
+    <div class="row end"><div><label>Root-passphrase</label><input type="password" name="passphrase" minlength="12" required autocomplete="off"></div></div>
+    <?php if (!$rootOpen): ?><?php vault_key_fields(true); ?><?php endif; ?>
+    <div class="actions"><button class="primary">Uitrollen</button><button type="button" data-close-dialog>Annuleren</button></div>
+    <p class="small mute">Dit duurt ongeveer een minuut (container maken, tekenen, starten).</p>
+  </form>
+</dialog>
+<?php endif; ?>
 
 <div class="card" id="sleutelkluis">
   <h2>3. Sleutelkluis (privésleutels van certificaten)</h2>

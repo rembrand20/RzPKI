@@ -78,7 +78,8 @@ final class Network
         }
         $res = App::agent()->call('scan/start', [
             'targets' => $targets, 'ports' => self::ports(), 'roots' => $roots,
-            'intermediates' => array_values(array_filter([App::setting('ica_pem'), App::setting('ica_prev_pem')])),
+            'intermediates' => array_values(array_filter([App::setting('ica_pem'), App::setting('ica_prev_pem'),
+                ...array_map(fn($c) => (string)$c['cert_pem'], array_values(Cas::all(true)))])),
             'timeout_ms' => 800, 'workers' => 64,
         ], 30);
         App::saveSettings(['scan_started' => (string)time(), 'scan_running_id' => (string)($res['id'] ?? '')]);

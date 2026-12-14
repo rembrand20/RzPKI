@@ -184,8 +184,13 @@ final class Monitor
             }
         }
         // CA-certificaten zelf
-        foreach (['ica_pem' => 'De intermediate CA', 'root_pem' => 'De root CA'] as $set => $label) {
-            $pem = App::setting($set);
+        $caPems = ['ica_pem' => ['De intermediate CA', App::setting('ica_pem')], 'root_pem' => ['De root CA', App::setting('root_pem')]];
+        foreach (Cas::all(true) as $slug => $ca) {
+            if ($slug !== '') {
+                $caPems["ica_$slug"] = ["Intermediate {$ca['name']}", (string)$ca['cert_pem']];
+            }
+        }
+        foreach ($caPems as $set => [$label, $pem]) {
             if ($pem === '' || !($x = @openssl_x509_parse($pem))) {
                 continue;
             }
@@ -322,7 +327,10 @@ final class Monitor
                     'date' => date('Y-m-d', $c['not_after'])], array_slice($exp, 0, 20)),
             ],
             'crl' => ['days' => $crl['days'] ?? null, 'next' => isset($crl['next']) ? date('c', $crl['next']) : null],
-            'ca' => ['online' => ($agent['containers']['rzpki-ca'] ?? '') === 'running', 'intermediate_days' => $days('ica_pem'), 'root_days' => $days('root_pem')],
+            'ca' => ['online' => ($agent['containers']['rzpki-ca'] ?? '') === 'running', 'intermediate_days' => $days('ica_pem'), 'root_days' => $days('root_pem'),
+                'intermediates' => array_values(array_map(fn($c) => ['name' => $c['name'], 'code' => $c['slug'] === '' ? 'standaard' : $c['slug'],
+                    'online' => ($agent['containers'][$c['container']] ?? '') === 'running',
+                    'days' => $c['info'] ? (int)floor(($c['info']['not_after'] - time()) / 86400) : null], Cas::all(true)))],
             'pending' => count(Requests::list(null, 'pending')),
             'network' => $net,
             'deployments' => ['total' => $dep['total'], 'errors' => $dep['errors'], 'stale' => $dep['stale']],
@@ -339,6 +347,16 @@ final class Monitor
             $add('warn', 'De PKI is nog niet volledig geïnstalleerd', 'Installeer de root en de intermediate CA om certificaten uit te geven.', '/pki', 'Naar PKI-installatie');
         } elseif (!$s['ca']['online']) {
             $add('err', 'De intermediate CA draait niet', 'Er kunnen nu geen certificaten worden uitgegeven of vernieuwd (ook ACME niet).', '/pki', 'Naar PKI');
+        }
+        foreach (Cas::all() as $slug => $ca) {
+            if ($slug === '') {
+                continue;
+            }
+            if ($ca['state'] === 'error') {
+                $add('warn', "Uitrollen van intermediate {$ca['name']} is mislukt", (string)$ca['error'], '/pki#intermediates', 'Naar PKI');
+            } elseif ($ca['state'] === 'active' && ($agent['containers'][$ca['container']] ?? '') !== 'running') {
+                $add('err', "Intermediate {$ca['name']} draait niet", 'Certificaten van dit intermediate kunnen nu niet worden uitgegeven, vernieuwd of ingetrokken.', '/pki#intermediates', 'Naar PKI');
+            }
         }
         if ($s['crl']['days'] !== null && $s['crl']['days'] < 30) {
             $add($s['crl']['days'] < 7 ? 'err' : 'warn', 'De root-CRL ' . self::when((int)$s['crl']['days']),
