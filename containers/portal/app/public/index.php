@@ -1235,6 +1235,19 @@ route('POST', '/certs/download', function () {
 });
 const REVOKE_REASONS = [0 => 'Niet gespecificeerd', 1 => 'Sleutel gecompromitteerd', 3 => 'Eigenaar gewijzigd',
     4 => 'Vervangen', 5 => 'Niet meer in gebruik'];
+/** Certificaat intrekken: bij step-ca, de CRL opnieuw laten maken en bewaarde sleutels wissen (portal en API). */
+function revokeCert(array $c, int $code, string $via = ''): void
+{
+    Cas::client($c['ca'] ?? '')->revoke($c['serial_dec'], $code, REVOKE_REASONS[$code]);
+    @unlink(App::$data . '/cache/' . (($c['ca'] ?? '') === '' ? 'ica' : "ica-{$c['ca']}") . '.crl');
+    $st = App::$db->prepare("SELECT * FROM requests WHERE serial_hex = ? AND key_file IS NOT NULL AND key_file <> ''");
+    $st->execute([$c['serial_hex']]);
+    foreach ($st->fetchAll() as $rq) {
+        Requests::deleteKey($rq);
+        App::audit('key_deleted', "#{$rq['id']} (certificaat ingetrokken)");
+    }
+    App::audit('cert_revoked', "{$c['cn']} {$c['serial_hex']} " . REVOKE_REASONS[$code] . $via);
+}
 route('POST', '/certs/([0-9a-f]+)/revoke', function (string $hex) {
     App::checkCsrf();
     App::require('approver');
@@ -1243,15 +1256,7 @@ route('POST', '/certs/([0-9a-f]+)/revoke', function (string $hex) {
     if (!isset(REVOKE_REASONS[$code])) {
         throw new HttpError(400, 'Ongeldige reden');
     }
-    Cas::client($c['ca'])->revoke($c['serial_dec'], $code, REVOKE_REASONS[$code]);
-    @unlink(App::$data . '/cache/' . ($c['ca'] === '' ? 'ica' : "ica-{$c['ca']}") . '.crl');
-    $st = App::$db->prepare("SELECT * FROM requests WHERE serial_hex = ? AND key_file IS NOT NULL AND key_file <> ''");
-    $st->execute([$c['serial_hex']]);
-    foreach ($st->fetchAll() as $rq) {
-        Requests::deleteKey($rq);
-        App::audit('key_deleted', "#{$rq['id']} (certificaat ingetrokken)");
-    }
-    App::audit('cert_revoked', "{$c['cn']} {$c['serial_hex']} " . REVOKE_REASONS[$code]);
+    revokeCert($c, $code);
     App::flash("Certificaat {$c['cn']} ingetrokken.");
     redirect("/certs/$hex");
 });
@@ -1848,11 +1853,24 @@ route('POST', '/tokens', function () {
         throw new HttpError(400, 'Ongeldige naam');
     }
     $auto = isset($_POST['auto_approve']) && $u['role'] === 'admin' ? 1 : 0;
+    $rev = isset($_POST['can_revoke']) ? 1 : 0;
     $token = 'rzp_' . StepCa::b64u(random_bytes(30));
-    App::$db->prepare('INSERT INTO tokens(username, name, token_hash, auto_approve, created_at) VALUES(?,?,?,?,?)')
-        ->execute([$u['username'], $name, hash('sha256', $token), $auto, time()]);
-    App::audit('token_created', $name . ($auto ? ' (auto-approve)' : ''));
+    App::$db->prepare('INSERT INTO tokens(username, name, token_hash, auto_approve, can_revoke, created_at) VALUES(?,?,?,?,?,?)')
+        ->execute([$u['username'], $name, hash('sha256', $token), $auto, $rev, time()]);
+    App::audit('token_created', $name . ($auto ? ' (auto-approve)' : '') . ($rev ? ' (eigen certificaten intrekken)' : ''));
     $_SESSION['new_token'] = $token;
+    redirect('/tokens');
+});
+// Bestaande token: "mag eigen certificaten intrekken" aan of uit (de token zelf blijft hetzelfde)
+route('POST', '/tokens/(\d+)/revoke-right', function (string $id) {
+    App::checkCsrf();
+    $u = App::require();
+    $on = post('on') === '1' ? 1 : 0;
+    $st = App::$db->prepare('UPDATE tokens SET can_revoke = ? WHERE id = ? AND username = ?');
+    $st->execute([$on, (int)$id, $u['username']]);
+    if ($st->rowCount() > 0) {
+        App::audit('token_revoke_right', "#$id " . ($on ? 'aan' : 'uit'));
+    }
     redirect('/tokens');
 });
 route('POST', '/tokens/(\d+)/delete', function (string $id) {
@@ -1934,6 +1952,38 @@ route('POST', '/api/v1/deployments', function () {
 route('GET', '/api/v1/requests', function () {
     [$u] = apiUser();
     App::json(array_map('RzPKI\apiRequest', Requests::list($u['username'], null, 100)));
+});
+/*
+ * Een eigen certificaat intrekken via de API (bijv. RzSense ruimt certificaten op die hij niet meer gebruikt).
+ * Alleen met een token met "Mag eigen certificaten intrekken", alleen certificaten die via een aanvraag van dezelfde
+ * gebruiker zijn uitgegeven, en alleen met de reden Vervangen (4) of Niet meer in gebruik (5). "Sleutel
+ * gecompromitteerd" en andermans certificaten blijven handwerk in het portal.
+ */
+route('POST', '/api/v1/certs/([0-9a-fA-F]{1,80})/revoke', function (string $hex) {
+    [$u, $t] = apiUser();
+    if (empty($t['can_revoke'])) {
+        throw new HttpError(403, 'Dit token mag geen certificaten intrekken (zet "Mag eigen certificaten intrekken" aan bij API-tokens).');
+    }
+    $hex = strtolower(ltrim($hex, '0')) ?: '0';
+    $b = json_decode((string)file_get_contents('php://input'), true) ?: [];
+    $code = (int)($b['reason'] ?? 5);
+    if (!in_array($code, [4, 5], true)) {
+        throw new HttpError(400, 'Via de API alleen met de reden 4 (Vervangen) of 5 (Niet meer in gebruik).');
+    }
+    $st = App::$db->prepare("SELECT id FROM requests WHERE serial_hex = ? AND requester = ? AND status = 'issued'");
+    $st->execute([$hex, $u['username']]);
+    $c = $st->fetchColumn() !== false ? Certs::find($hex) : null;
+    if ($c === null) {
+        throw new HttpError(404, 'Niet gevonden (of niet door deze gebruiker aangevraagd)');
+    }
+    if ($c['status'] === 'revoked') {
+        App::json(['serial' => $hex, 'status' => 'revoked', 'already' => true]);
+    }
+    if ($c['status'] === 'expired') {
+        App::json(['serial' => $hex, 'status' => 'expired']);
+    }
+    revokeCert($c, $code, ' (API, token ' . $t['name'] . ')');
+    App::json(['serial' => $hex, 'status' => 'revoked']);
 });
 route('GET', '/api/v1/requests/(\d+)', function (string $id) {
     [$u] = apiUser();

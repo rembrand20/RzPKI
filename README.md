@@ -223,6 +223,13 @@ Lukt het niet, dan zet de agent de oude configuratie terug. ACME gebruikt geen t
 
 Je downloadt de CLI in het portal onder **ACME & CLI → Downloads**. Maak een API-token aan onder **API-tokens**.
 
+**Eigen certificaten intrekken via de API.** Een token met **Mag eigen certificaten intrekken** (aan te zetten bij het
+maken van de token, of later in de lijst bij **API-tokens**) kan certificaten intrekken die met hetzelfde account zijn
+aangevraagd: `POST /api/v1/certs/<serienummer>/revoke` met `{"reason": 4}` (Vervangen) of `{"reason": 5}` (Niet meer in
+gebruik). Andermans certificaten en de reden *Sleutel gecompromitteerd* blijven handwerk in het portal. Elke intrekking
+staat in het auditlog met de naam van de token, en de CRL wordt meteen opnieuw gemaakt. RzSense gebruikt dit om
+certificaten in te trekken die hij zelf aanvroeg en niet meer gebruikt.
+
 ```bash
 # Linux
 sudo rzpki config --server https://pki.thuis.example.nl --token rzp_...   # bevestigt de root-fingerprint
