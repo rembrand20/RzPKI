@@ -62,6 +62,7 @@ Set-AuthenticodeSignature -FilePath .\script.ps1 -Certificate $cert -TimestampSe
 </div>
 <?php endif; ?>
 <?php if ($r['status'] === 'issued' && $info): ?>
+<?php if ($r['status'] === 'issued' || $deploys) deploys_box($deploys, $r['cn']); ?>
 <?php deploy_help(Bundle::safeName($r['cn']), $s['fqdn']); ?>
 <?php if ($r['requester'] === $user['username'] || $user['role'] === 'admin') renew_box($r, $tpl, $user, $renewals); ?>
 <?php endif; ?>

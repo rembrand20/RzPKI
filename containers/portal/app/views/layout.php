@@ -7,6 +7,7 @@ $ic = [
     'new' => '<circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/>',
     'mine' => '<path d="M9 6h11M9 12h11M9 18h11"/><circle cx="4.5" cy="6" r="1.2"/><circle cx="4.5" cy="12" r="1.2"/><circle cx="4.5" cy="18" r="1.2"/>',
     'acme' => '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M12 15h5"/>',
+    'deploy' => '<path d="M12 3v11M7.5 9.5 12 14l4.5-4.5"/><path d="M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4"/>',
     'key' => '<circle cx="8" cy="15" r="4"/><path d="m10.8 12.2 8.7-8.7M16 7l3 3M18.5 4.5l2 2"/>',
     'rpm' => '<path d="M21 8 12 3 3 8v8l9 5 9-5z"/><path d="m3 8 9 5 9-5M12 13v8"/>',
     'pki' => '<path d="M12 3 4 6v6c0 4.5 3.4 8 8 9 4.6-1 8-4.5 8-9V6z"/><rect x="9" y="11" width="6" height="5" rx="1"/><path d="M10 11V9.5a2 2 0 0 1 4 0V11"/>',
@@ -64,6 +65,7 @@ $nav = function (string $href, string $icon, string $label, bool $on, string $ex
     <?php $nav('/requests', 'mine', 'Mijn aanvragen', str_starts_with($p, '/requests')); ?>
     <?php $nav('/acme', 'acme', 'ACME &amp; CLI', in_array($p, ['/acme', '/downloads'], true)); ?>
     <?php $nav('/tokens', 'key', 'API-tokens', $p === '/tokens'); ?>
+    <?php $nav('/deployments', 'deploy', 'Installaties', $p === '/deployments'); ?>
     <?php if (App::can('approver')) $nav('/gpg', 'rpm', 'RPM-signing', str_starts_with($p, '/gpg')); ?>
     <?php if ($user['role'] === 'admin'): ?>
       <div class="grp">Beheer</div>

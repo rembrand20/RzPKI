@@ -194,6 +194,38 @@ rzpki.exe request --template code --cn "Rehman Code Signing" --san rehman@exampl
 
 Exitcodes: `0` = uitgegeven, `2` = nog pending (later ophalen met `rzpki fetch <id>`), `1` = fout.
 
+### Automatisch installeren en vernieuwen (`rzpki deploy`)
+
+Voor apps in Podman of Docker doet de CLI alles zelf: certificaat aanvragen, bestanden neerzetten, de app instellen, de container herstarten, controleren en op tijd vernieuwen. Het commando maak je in het portal onder **Installaties** (of via **Netwerk → Vervangen door RzPKI-certificaat** bij een dienst met een vreemd of zelfondertekend certificaat).
+
+```bash
+sudo rzpki deploy add --container sabnzbd --cn sabnzbd.thuis.lan        # profiel wordt uit de image geraden
+sudo rzpki deploy add --container sonarr  --cn sonarr.thuis.lan
+sudo rzpki deploy add qbit --profile qbittorrent --container qbittorrent --cn qbit.thuis.lan
+sudo rzpki deploy timer                                                   # dagelijkse systemd-timer
+rzpki deploy list
+```
+
+| Profiel | Bestand | Past aan | HTTPS-poort |
+|---|---|---|---|
+| `sabnzbd` | PEM (fullchain + sleutel) | `sabnzbd.ini` | 9090 (HTTP blijft op 8080) |
+| `sonarr`, `radarr`, `lidarr`, `readarr`, `prowlarr`, `whisparr` | PFX met wachtwoord | `config.xml` | SslPort (9898 / 6868 / 6969) |
+| `qbittorrent` | PEM | `qBittorrent.conf` | zelfde poort als de WebUI (zet in de *arr-apps "Use SSL" aan) |
+| `nzbget` | PEM | `nzbget.conf` | 6791 |
+| `jellyfin` | PFX | `network.xml` | 8920 |
+| `tautulli` | PEM | `config.ini` | zelfde poort (8181) |
+| `pem`, `pfx` | losse bestanden in `--dir` | niets; herstart de container of `--reload "commando"` | |
+
+Bazarr, Overseerr en Jellyseerr hebben geen eigen HTTPS: zet er een reverse proxy voor.
+
+Wat een run doet:
+- **Container zoeken** met `podman`/`docker inspect`: de configmap (de map op `/config`), de gepubliceerde poorten, ook als de app het netwerk van een andere container gebruikt (`--network container:vpn`). Als root vindt hij ook rootless containers van gebruikers (of geef `--podman-user` op).
+- **Aanvragen** met een nieuwe sleutel als er nog niets staat, als de sleutel niet bij het certificaat past, als een naam ontbreekt of als 2/3 van de looptijd voorbij is. Een vernieuwing wordt in het portal aan de vorige aanvraag gekoppeld. Moet een aanvraag worden goedgekeurd, dan bewaart de CLI de sleutel (0600) en installeert de volgende run hem (exitcode 2 tot dan).
+- **Installeren** in `<configmap>/rzpki/` met de eigenaar van de configmap (PUID), sleutel 0600, atomair.
+- **App instellen**: alleen de HTTPS-instellingen, met een eenmalige kopie `*.rzpki-backup`. Is er iets aan de config veranderd, dan gaat het als stop → aanpassen → start (apps schrijven hun config bij het afsluiten); anders alleen een herstart.
+- **Controleren**: TLS-verbinding met de CN als SNI op de gepubliceerde poort. Het geserveerde serienummer moet het nieuwe zijn en de keten moet kloppen. Serveert de app nog het oude certificaat, dan herstart hij één keer. Stuurt de app de intermediate niet mee, dan is de status *waarschuwing*.
+- **Melden** aan het portal: **Installaties** toont per app de status, en het certificaat en de aanvraag tonen waar ze geïnstalleerd zijn. Een mislukte installatie, of een installatie die zich 3 dagen niet meldt (timer staat stil), komt op het dashboard en in Home Assistant.
+
 ### Code signing (PowerShell)
 
 Je vraagt dit aan met het template *Code signing* (portal of CLI). Daarna:
@@ -241,7 +273,7 @@ Onder **Instellingen → Mail** vul je een SMTP-server in (STARTTLS, TLS of zond
 
 ## Netwerkscan
 
-**Beheer → Netwerk** zoekt TLS-diensten op je netwerk. Je geeft zelf op wat er gescand wordt: bereiken (`192.168.2.0/24`, `192.168.2.10-50`), losse namen of IP-adressen, en namen met een poort (`truenas.thuis.lan:443`). De poorten vul je zelf aan (standaard 443, 8443, 8006, 8007, 9443, 5001, 8080, 9090, 636, 853, 993, 995, 465). De agent scant vanaf de host, dus ook apparaten buiten het containernetwerk.
+**Beheer → Netwerk** zoekt TLS-diensten op je netwerk. Je geeft zelf op wat er gescand wordt: bereiken (`192.168.2.0/24`, `192.168.2.10-50`), losse namen of IP-adressen, en namen met een poort (`truenas.thuis.lan:443`). De poorten vul je zelf aan (standaard 443, 8443, 8006, 8007, 9443, 5001, 8080, 9090, 9898, 6868, 6969, 6791, 8920, 636, 853, 993, 995, 465). De agent scant vanaf de host, dus ook apparaten buiten het containernetwerk.
 
 Per dienst zie je welk certificaat erop staat en wie het uitgaf, wanneer het verloopt, en of het:
 - vertrouwd wordt door deze PKI (ook de vorige root tijdens een rootwissel) of door een publieke CA;
@@ -249,7 +281,7 @@ Per dienst zie je welk certificaat erop staat en wie het uitgaf, wanneer het ver
 - bij de **naam** past waarmee je het apparaat aanspreekt (bij IP-adressen via reverse DNS);
 - in de goede volgorde staat, niet verlopen of ingetrokken is, en of er al een **nieuwer certificaat** klaarstaat dat nog niet is geïnstalleerd.
 
-Een certificaat van deze PKI wordt gekoppeld aan het uitgegeven certificaat. Een dienst die je niet wilt volgen, zet je op **Negeren**. Scannen kan met de hand of automatisch (elke dag of elke week). Een naam blijft in de lijst staan als hij niet meer reageert, zodat je ziet dat een apparaat wegvalt.
+Een certificaat van deze PKI wordt gekoppeld aan het uitgegeven certificaat. Bij een dienst met een vreemd of zelfondertekend certificaat staat **Vervangen door RzPKI-certificaat**: dat maakt het `rzpki deploy`-commando (profiel geraden uit de poort), of vult met **Handmatig** een aanvraag voor. Een dienst die door `rzpki deploy` wordt beheerd, krijgt een label met de status. Een dienst die je niet wilt volgen, zet je op **Negeren**. Scannen kan met de hand of automatisch (elke dag of elke week). Een naam blijft in de lijst staan als hij niet meer reageert, zodat je ziet dat een apparaat wegvalt.
 
 ## Home Assistant
 

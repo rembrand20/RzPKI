@@ -19,6 +19,7 @@ require __DIR__ . '/../src/Ops.php';
 require __DIR__ . '/../src/Network.php';
 require __DIR__ . '/../src/Monitor.php';
 require __DIR__ . '/../src/Preview.php';
+require __DIR__ . '/../src/Deployments.php';
 require __DIR__ . '/../views/_ui.php';
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
@@ -986,7 +987,7 @@ route('GET', '/certs/([0-9a-f]+)', function (string $hex) {
     $tpl = $req ? (!empty($req['template_id']) ? Templates::get((int)$req['template_id']) : Templates::bySlug((string)$req['kind'])) : null;
     App::view('cert', ['c' => $c, 'info' => Crypto::certInfo($c['pem']), 'req' => $req, 'keyMode' => $mode, 'tpl' => $tpl,
         'timeline' => Monitor::timeline($req ? (int)$req['id'] : null, $c['serial_hex']), 'usedAt' => Monitor::installedAt($c['serial_hex']),
-        'renewals' => $req ? Monitor::renewals((int)$req['id']) : []]);
+        'renewals' => $req ? Monitor::renewals((int)$req['id']) : [], 'deploys' => Deployments::forSerial($c['serial_hex'])]);
 });
 route('GET', '/certs/([0-9a-f]+)/(pem|der|fullchain)', function (string $hex, string $fmt) {
     App::require();
@@ -1330,7 +1331,8 @@ route('GET', '/requests/(\d+)', function (string $id) {
         'tpl' => !empty($r['template_id']) ? Templates::get((int)$r['template_id']) : Templates::bySlug((string)$r['kind']),
         'info' => $r['cert_pem'] ? Crypto::certInfo($r['cert_pem']) : null,
         'timeline' => Monitor::timeline((int)$r['id'], $r['serial_hex'] ?: null), 'renewals' => Monitor::renewals((int)$r['id']),
-        'usedAt' => $r['serial_hex'] ? Monitor::installedAt((string)$r['serial_hex']) : []]);
+        'usedAt' => $r['serial_hex'] ? Monitor::installedAt((string)$r['serial_hex']) : [],
+        'deploys' => Deployments::forRequest((int)$r['id'], (string)$r['serial_hex'])]);
 });
 /** Vernieuwen: nieuwe aanvraag met dezelfde namen, hetzelfde template en dezelfde geldigheid. */
 function renewKeyType(string $csr, array $t): string
@@ -1777,6 +1779,14 @@ route('POST', '/api/v1/requests', function () {
         (string)($b['note'] ?? 'via CLI'), (bool)$t['auto_approve'], isset($b['days']) ? (int)$b['days'] : null);
     App::json(apiRequest(Requests::get($id)), 201);
 });
+route('POST', '/api/v1/deployments', function () {
+    [$u] = apiUser();
+    $b = json_decode((string)file_get_contents('php://input'), true);
+    if (!is_array($b)) {
+        throw new HttpError(400, 'JSON verwacht');
+    }
+    App::json(Deployments::report($u, $b));
+});
 route('GET', '/api/v1/requests', function () {
     [$u] = apiUser();
     App::json(array_map('RzPKI\apiRequest', Requests::list($u['username'], null, 100)));
@@ -1906,6 +1916,45 @@ function backup_list(): array
     }
 }
 // ====================================================================== netwerkscan
+// ====================================================================== installaties (rzpki deploy)
+route('GET', '/deployments', function () {
+    $u = App::require();
+    $admin = $u['role'] === 'admin';
+    $g = fn(string $k, int $max = 255) => mb_substr(trim((string)($_GET[$k] ?? '')), 0, $max);
+    $f = ['profile' => $g('profile', 16), 'container' => $g('container', 64), 'name' => $g('name', 64), 'cn' => strtolower($g('cn')),
+        'sans' => $g('sans', 500), 'template' => $g('template', 16) ?: 'web', 'dir' => $g('dir', 255), 'port' => $g('port', 5), 'verify' => $g('verify')];
+    $from = null;
+    if ($admin && ctype_digit($g('from', 10))) {
+        $st = App::$db->prepare('SELECT * FROM endpoints WHERE id = ?');
+        $st->execute([(int)$g('from', 10)]);
+        $from = $st->fetch() ?: null;
+        if ($from) {
+            $f['cn'] = $f['cn'] ?: strtolower(filter_var($from['host'], FILTER_VALIDATE_IP) && $from['name'] ? $from['name'] : $from['host']);
+            $f['profile'] = $f['profile'] ?: Deployments::guessByPort((int)$from['port']);
+            if ($f['profile'] !== '' && $f['container'] === '') {
+                $f['container'] = $f['profile'];
+            }
+        }
+    }
+    if (!isset(Deployments::PROFILES[$f['profile']])) {
+        $f['profile'] = '';
+    }
+    $tpls = array_filter(Templates::forUser($u), fn($t) => $t['key_source'] !== 'portal' && in_array('serverAuth', $t['eku'], true));
+    App::view('deployments', ['list' => Deployments::all($admin ? null : $u['username']), 'admin' => $admin, 'f' => $f, 'from' => $from,
+        'tpls' => $tpls, 'cmd' => $f['profile'] !== '' ? Deployments::command($f) : '']);
+});
+route('POST', '/deployments/(\d+)/delete', function (string $id) {
+    App::checkCsrf();
+    $u = App::require();
+    $d = Deployments::get((int)$id) ?? throw new HttpError(404, 'Niet gevonden');
+    if ($d['username'] !== $u['username'] && $u['role'] !== 'admin') {
+        throw new HttpError(404, 'Niet gevonden');
+    }
+    App::$db->prepare('DELETE FROM deployments WHERE id = ?')->execute([(int)$id]);
+    App::audit('deploy_removed', "{$d['name']} op {$d['host']} (uit de lijst)");
+    App::flash("{$d['name']} op {$d['host']} is uit de lijst gehaald. Draait de timer daar nog, dan verschijnt hij bij de volgende run weer; zet hem uit met: rzpki deploy remove {$d['name']}");
+    redirect('/deployments');
+});
 route('GET', '/network', function () {
     App::require('admin');
     $agentErr = '';
@@ -1921,7 +1970,7 @@ route('GET', '/network', function () {
         'problems' => !$e['ignored'] && $e['sev'] !== 'ok', 'expiring' => !$e['ignored'] && $e['days'] !== null && $e['days'] < 30,
         'ignored' => (bool)$e['ignored'], default => true,
     }));
-    App::view('network', ['st' => $st, 'agentErr' => $agentErr, 'list' => $shown, 'sum' => Network::summary($list), 'f' => $f,
+    App::view('network', ['st' => $st, 'agentErr' => $agentErr, 'list' => $shown, 'sum' => Network::summary($list), 'f' => $f, 'deps' => Deployments::all(),
         'old' => $_SESSION['network_old'] ?? []]);
 });
 route('GET', '/network/status', function () {

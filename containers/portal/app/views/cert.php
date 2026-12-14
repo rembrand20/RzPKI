@@ -31,6 +31,7 @@
   <div><label class="check"><input type="checkbox" required> Ik weet het zeker</label></div>
   <div><button class="danger">Intrekken</button></div>
 </form></div><?php endif; ?>
+<?php if ($c['status'] === 'valid' || $deploys) deploys_box($deploys, $c['cn']); ?>
 <?php if ($c['status'] === 'valid') deploy_help(Bundle::safeName($c['cn']), $s['fqdn']); ?>
 <?php timeline_box($timeline); ?>
 <details class="card"><summary>PEM</summary><pre><?= e($c['pem']) ?></pre></details>

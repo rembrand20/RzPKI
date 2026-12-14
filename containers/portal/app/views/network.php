@@ -37,7 +37,7 @@ wanneer het verloopt, of het vertrouwd wordt, of de keten compleet is en of de n
   </div>
 <table class="net">
 <tr><th>Adres</th><th>Certificaat</th><th>Status</th><th>Verloopt</th><th>Opmerkingen</th><th></th></tr>
-<?php foreach ($list as $e): [$tl, $tc] = $tf($e); ?>
+<?php foreach ($list as $e): [$tl, $tc] = $tf($e); $dep = Deployments::forEndpoint($e, $deps); ?>
 <tr class="<?= $e['ignored'] ? 'mute' : '' ?>">
   <td><strong><?= e($e['host']) ?>:<?= (int)$e['port'] ?></strong>
     <div class="small mute"><?= e(implode(' · ', array_filter([$e['name'] !== $e['host'] ? $e['name'] : '', $e['ip'] !== $e['host'] ? $e['ip'] : '', $e['version']]))) ?></div>
@@ -52,6 +52,10 @@ wanneer het verloopt, of het vertrouwd wordt, of de keten compleet is en of de n
   <td class="small"><?php if ($e['error'] !== ''): ?><div class="err-c"><?= e($e['error']) ?></div><?php endif; ?>
     <?php foreach ($e['problems'] as $pr): ?><div><?= e($pr) ?></div><?php endforeach; ?>
     <?php if ($e['sev'] === 'ok' && $e['error'] === ''): ?><span class="ok-c">In orde</span><?php endif; ?>
+    <?php if ($dep): ?><div><a class="pill <?= (Deployments::STATUS[$dep['state']] ?? ['', 'p-mute'])[1] ?>" href="/deployments" title="<?= e($dep['message']) ?>">rzpki deploy: <?= e($dep['name'] . ' op ' . $dep['host']) ?></a></div>
+    <?php elseif ($e['tls'] && $e['trust'] !== 'rzpki' && $e['trust'] !== 'public' && !$e['ignored']): ?><div class="actions" style="margin:4px 0 0">
+      <a class="btn sm primary" href="/deployments?from=<?= (int)$e['id'] ?>#commando" title="Automatisch een RzPKI-certificaat installeren en vernieuwen met rzpki deploy">Vervangen door RzPKI-certificaat</a>
+      <a class="btn sm" href="/request?cn=<?= urlencode(strtolower($e['name'] && filter_var($e['host'], FILTER_VALIDATE_IP) ? $e['name'] : $e['host'])) ?>&amp;sans=<?= urlencode(filter_var($e['ip'], FILTER_VALIDATE_IP) ? $e['ip'] : '') ?>" title="Zelf aanvragen en installeren">Handmatig</a></div><?php endif; ?>
     <?php if ($e['chain']): ?><details><summary class="small">Keten (<?= count($e['chain']) ?>)</summary>
       <ol class="chain"><?php foreach ($e['chain'] as $c): ?><li><strong><?= e($c['cn'] ?: $c['subject']) ?></strong>
         <div class="mute">uitgegeven door <?= e($c['issuer_cn']) ?> · <?= e($c['key']) ?> · geldig tot <?= date('d-m-Y', (int)$c['not_after']) ?><?= $c['self_signed'] ? ' · zelfondertekend' : '' ?></div>
@@ -74,7 +78,7 @@ wanneer het verloopt, of het vertrouwd wordt, of de keten compleet is en of de n
         Een naam wordt altijd getoond, ook als hij niet bereikbaar is; zo zie je meteen als een apparaat wegvalt. <code>#</code> = commentaar.</div></div>
     <div style="flex:1 1 220px"><label>Poorten</label>
       <textarea name="scan_ports" rows="3" class="mono"><?= e($old['scan_ports'] ?? $s['scan_ports']) ?></textarea>
-      <div class="hint">Standaard: <?= e(Network::DEFAULT_PORTS) ?>. 8006 = Proxmox, 8007 = Proxmox Backup, 5001 = Synology, 8443 = UniFi, 9090 = SABnzbd/Cockpit, 853 = DNS-over-TLS (AdGuard), 636 = LDAPS.</div>
+      <div class="hint">Standaard: <?= e(Network::DEFAULT_PORTS) ?>. 8006 = Proxmox, 8007 = Proxmox Backup, 5001 = Synology, 8443 = UniFi, 9090 = SABnzbd/Cockpit, 9898/6868/6969 = Sonarr/Radarr, Lidarr/Readarr, Prowlarr (HTTPS), 6791 = NZBGet, 8920 = Jellyfin, 853 = DNS-over-TLS (AdGuard), 636 = LDAPS.</div>
       <label>Automatisch scannen</label>
       <div class="row"><div><select name="scan_auto"><?php foreach (Network::AUTO as $k => $l): ?><option value="<?= $k ?>" <?= $s['scan_auto'] === $k ? 'selected' : '' ?>><?= e($l) ?></option><?php endforeach; ?></select></div>
         <div><input type="time" name="scan_time" value="<?= e($s['scan_time']) ?>"></div></div>

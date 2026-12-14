@@ -9,7 +9,7 @@ namespace RzPKI;
  */
 final class Network
 {
-    public const DEFAULT_PORTS = '443, 8443, 8006, 8007, 9443, 5001, 8080, 9090, 636, 853, 993, 995, 465';
+    public const DEFAULT_PORTS = '443, 8443, 8006, 8007, 9443, 5001, 8080, 9090, 9898, 6868, 6969, 6791, 8920, 636, 853, 993, 995, 465';
     public const AUTO = ['' => 'Niet automatisch', 'daily' => 'Elke dag', 'weekly' => 'Elke week (maandag)'];
     public const TRUST = [
         'rzpki' => ['Vertrouwd (RzPKI)', 'p-ok'], 'public' => ['Vertrouwd (publiek)', 'p-ok'],

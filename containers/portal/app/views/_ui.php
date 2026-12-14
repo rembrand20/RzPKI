@@ -241,7 +241,10 @@ keytool -delete -alias unifi -keystore \$KS -storepass aircontrolenterprise
 keytool -importkeystore -srckeystore unifi.p12 -srcstoretype PKCS12 -srcstorepass aircontrolenterprise \\
   -destkeystore \$KS -deststorepass aircontrolenterprise -destkeypass aircontrolenterprise -alias unifi -noprompt
 systemctl restart unifi   # of: herstart de container</pre>"],
-        'sab' => ['SABnzbd', "<ol><li>Download met <em>PEM samenvoegen</em> uit, dan krijg je losse bestanden. Zet {$fc} en {$key} in de configmap van SABnzbd,
+        'auto' => ['SABnzbd, Sonarr, Radarr, qBittorrent, Jellyfin … (automatisch)', "<p>Draait de app in Podman of Docker? Laat <code>rzpki deploy</code> het doen:
+            die vraagt het certificaat aan, zet de bestanden in de configmap, past de instellingen van de app aan, herstart de container,
+            controleert het resultaat en vernieuwt op tijd. <a href=\"/deployments?cn={$n}#commando\">Commando maken</a></p>"],
+        'sab' => ['SABnzbd', "<p class=\"small\">Liever automatisch (ook vernieuwen)? Kies hierboven <em>automatisch</em>.</p><ol><li>Download met <em>PEM samenvoegen</em> uit, dan krijg je losse bestanden. Zet {$fc} en {$key} in de configmap van SABnzbd,
               bijv. <code>/config/certs/</code> in de container (Docker), <code>~/.sabnzbd/certs/</code> (Linux) of <code>%LOCALAPPDATA%\\sabnzbd\\certs\\</code> (Windows).
               De gebruiker waaronder SABnzbd draait (in Docker: PUID) moet ze kunnen lezen.</li>
             <li><em>Config → General → Security</em>: <em>Enable HTTPS</em> aan, kies een aparte <em>HTTPS Port</em> (bijv. 9090) zodat http op 8080 blijft werken.</li>
@@ -289,6 +292,23 @@ wmic /namespace:\\\\root\\cimv2\\TerminalServices PATH Win32_TSGeneralSetting Se
 }
 
 /** Eén korte melding (na een actie) in dezelfde stijl als de meldingen bovenaan. */
+/** Installaties (rzpki deploy) van dit certificaat, of een link om er een te maken. */
+function deploys_box(array $deploys, string $cn): void
+{
+    if (!$deploys) {
+        echo '<p class="small mute">Automatisch installeren en vernieuwen op SABnzbd, Sonarr, Radarr, qBittorrent, Jellyfin en andere apps in Podman/Docker?'
+            . ' <a href="/deployments?cn=' . e(urlencode($cn)) . '#commando">Maak een installatie met rzpki deploy</a>.</p>';
+        return;
+    }
+    echo '<div class="card" id="installaties"><h2>Automatisch geïnstalleerd</h2><ul class="plain">';
+    foreach ($deploys as $d) {
+        [$l, $c] = Deployments::STATUS[$d['state']] ?? [$d['state'], 'p-mute'];
+        echo '<li><span class="pill ' . $c . '">' . e($l) . '</span> <strong>' . e($d['name']) . '</strong> (' . e($d['title']) . ') op ' . e($d['host'])
+            . ' <span class="small mute">· laatste melding ' . fmt_ts((int)$d['last_seen']) . ($d['message'] !== '' ? ' · ' . e($d['message']) : '') . '</span></li>';
+    }
+    echo '</ul><p class="small mute">rzpki deploy vernieuwt dit certificaat zelf na 2/3 van de looptijd. <a href="/deployments">Alle installaties</a></p></div>';
+}
+
 function flash_box(string $kind, string $msg): void
 {
     $sev = in_array($kind, ['ok', 'warn', 'err'], true) ? $kind : 'info';

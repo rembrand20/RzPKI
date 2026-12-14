@@ -7,6 +7,7 @@
 //	rzpki status  <id>
 //	rzpki fetch   <id> [--out DIR] [--store]
 //	rzpki list
+//	rzpki deploy add|run|list|remove|profiles|timer         (zie deploy.go)
 package main
 
 import (
@@ -726,6 +727,10 @@ Gebruik:
   rzpki status  <id>
   rzpki fetch   <id> [--out MAP] [--store [--user]]
   rzpki list
+  rzpki deploy add NAAM --profile sonarr --container sonarr --cn sonarr.thuis.lan
+                                       automatisch installeren en vernieuwen (SABnzbd, *arr, qBittorrent,
+                                       NZBGet, Jellyfin, Tautulli, of losse PEM/PFX-bestanden)
+  rzpki deploy run | list | remove NAAM | profiles | timer
   rzpki version
 
 Exitcodes: 0 = ok/uitgegeven, 2 = nog pending, 1 = fout
@@ -753,11 +758,17 @@ func main() {
 		err = cmdStatus(os.Args[2:])
 	case "list":
 		err = cmdList()
+	case "deploy":
+		err = cmdDeploy(os.Args[2:])
 	case "version", "--version":
 		fmt.Println("rzpki", version)
 	default:
 		usage()
 		os.Exit(1)
+	}
+	var ec exitCode
+	if errors.As(err, &ec) {
+		os.Exit(int(ec))
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "FOUT:", err)

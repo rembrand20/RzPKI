@@ -305,6 +305,7 @@ final class Monitor
             }
         }
         $net = Network::summary();
+        $dep = Deployments::counts();
         $next = $exp ? reset($exp) : null;
         if (!$next && $valid) {
             $v = $valid;
@@ -324,6 +325,7 @@ final class Monitor
             'ca' => ['online' => ($agent['containers']['rzpki-ca'] ?? '') === 'running', 'intermediate_days' => $days('ica_pem'), 'root_days' => $days('root_pem')],
             'pending' => count(Requests::list(null, 'pending')),
             'network' => $net,
+            'deployments' => ['total' => $dep['total'], 'errors' => $dep['errors'], 'stale' => $dep['stale']],
             'backup' => ['last_ok' => $lastOk ?: null, 'age_days' => $lastOk ? (int)floor((time() - $lastOk) / 86400) : null, 'last_state' => $lastState],
             'update' => ['available' => !empty($ops['version']['available']), 'current' => (string)($ops['version']['current'] ?? ''),
                 'latest' => Ops::label($ops['version'] ?? [])],
@@ -355,6 +357,14 @@ final class Monitor
             $add('warn', $net['problems'] . ($net['problems'] === 1 ? ' dienst' : ' diensten') . ' op het netwerk met een waarschuwing', 'Bijvoorbeeld een onvolledige keten of een certificaat dat binnenkort verloopt.', '/network?f=problems', 'Bekijken');
         } elseif (!$net['last']) {
             $add('info', 'Het netwerk is nog niet gescand', 'Laat de portal zoeken welke certificaten er op je apparaten staan, en of ze kloppen.', '/network', 'Netwerkscan instellen');
+        }
+        if ($dep['errors']) {
+            $add('err', $dep['errors'] . ($dep['errors'] === 1 ? ' automatische installatie mislukt' : ' automatische installaties mislukt'),
+                implode(', ', array_slice($dep['error_names'], 0, 5)), '/deployments', 'Bekijken');
+        }
+        if ($dep['stale']) {
+            $add('warn', $dep['stale'] . ($dep['stale'] === 1 ? ' installatie meldt' : ' installaties melden') . ' zich niet meer',
+                'Al ' . Deployments::STALE_DAYS . ' dagen geen melding van rzpki deploy. Draait de timer nog (rzpki deploy timer)?', '/deployments', 'Bekijken');
         }
         if ($s['backup']['last_state'] === 'failed') {
             $add('err', 'De laatste backup is mislukt', 'Bekijk het log op de backuppagina.', '/backup', 'Naar backup');

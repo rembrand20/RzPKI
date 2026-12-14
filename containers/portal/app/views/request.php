@@ -38,13 +38,13 @@
     <?php if ($gen): ?>
     <div class="tab tab-gen">
       <div class="row">
-        <div><label>Common Name (CN)</label><input type="text" name="cn" placeholder="<?= e($t['san']['email'] && !$t['san']['dns'] ? 'Jan Jansen of jan@thuis.lan' : 'nas.' . ($t['domains'][0] ?? 'thuis.lan')) ?>"></div>
+        <div><label>Common Name (CN)</label><input type="text" name="cn" value="<?= e(mb_substr((string)($_GET['cn'] ?? ''), 0, 255)) ?>" placeholder="<?= e($t['san']['email'] && !$t['san']['dns'] ? 'Jan Jansen of jan@thuis.lan' : 'nas.' . ($t['domains'][0] ?? 'thuis.lan')) ?>"></div>
         <div><label>Sleuteltype</label><select name="key_type">
           <?php foreach ($t['key_types'] as $k): ?><option value="<?= $k ?>" <?= $k === $t['key_default'] ? 'selected' : '' ?>><?= Crypto::KEY_TYPES[$k] ?></option><?php endforeach; ?></select></div>
       </div>
       <?php if ($sanTypes): ?>
       <label>SAN's <span class="hint"><?= e(implode(', ', $sanTypes)) ?>, gescheiden door komma of spatie<?= $t['san']['cn_as_san'] ? '. De CN wordt automatisch toegevoegd.' : '' ?></span></label>
-      <input type="text" name="sans" placeholder="<?= e($t['san']['dns'] ? 'nas.' . ($t['domains'][0] ?? 'thuis.lan') . ($t['san']['ip'] ? ', 192.168.2.10' : '') : 'jan@' . ($t['domains'][0] ?? 'thuis.lan')) ?>">
+      <input type="text" name="sans" value="<?= e(mb_substr((string)($_GET['sans'] ?? ''), 0, 500)) ?>" placeholder="<?= e($t['san']['dns'] ? 'nas.' . ($t['domains'][0] ?? 'thuis.lan') . ($t['san']['ip'] ? ', 192.168.2.10' : '') : 'jan@' . ($t['domains'][0] ?? 'thuis.lan')) ?>">
       <?php endif; ?>
       <?php if (empty($user['uk_pub'])): ?>
       <div class="row">

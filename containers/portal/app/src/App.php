@@ -87,6 +87,7 @@ final class App
         }
         Network::migrate($ai, $text);
         Monitor::migrate($ai, $text);
+        Deployments::migrate($ai, $text);
         // kolommen toegevoegd in latere versies
         foreach (['requests' => ['key_downloaded_at INT', 'template_id INT', 'days INT'],
                   'users' => ['totp_secret VARCHAR(255)', 'totp_last BIGINT', 'wa_handle VARCHAR(64)', 'uk_pub VARCHAR(64)', 'uk_sec TEXT']] as $tbl => $cols) {
