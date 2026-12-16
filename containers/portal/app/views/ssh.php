@@ -20,8 +20,8 @@ $fqdn = $s['fqdn']; $dom = preg_replace('/^[^.]+\./', '', $fqdn); ?>
 <?php else: ?>
 
 <?php if ($res): ?>
-<div class="card" id="resultaat">
-  <h2><?= $res['type'] === 'user' ? 'Je gebruikerscertificaat' : 'Hostcertificaat' ?></h2>
+<div class="card" id="resultaat" style="border-color:var(--ok)">
+  <h2>Gemaakt: <?= $res['type'] === 'user' ? 'je gebruikerscertificaat' : 'hostcertificaat voor ' . e($res['principals'][0] ?? '') ?></h2>
   <p class="small">Principals: <b><?= e(implode(', ', $res['principals'])) ?></b> · geldig tot <?= fmt_ts($res['valid_before']) ?> · sleutel <span class="mono"><?= e($res['fp']) ?></span></p>
   <textarea id="ssh-cert" class="mono" rows="5" readonly><?= e($res['cert']) ?></textarea>
   <div class="actions"><button type="button" data-copy="ssh-cert">Kopiëren</button></div>
@@ -29,13 +29,14 @@ $fqdn = $s['fqdn']; $dom = preg_replace('/^[^.]+\./', '', $fqdn); ?>
     <p class="small">Sla op naast je sleutel, met <code>-cert.pub</code>: bij <code>~/.ssh/id_ed25519</code> hoort <code>~/.ssh/id_ed25519-cert.pub</code>. OpenSSH gebruikt het dan vanzelf.</p>
   <?php else: ?>
     <p class="small">Op de server: sla op als <code>/etc/ssh/ssh_host_ed25519_key-cert.pub</code> (naast de hostsleutel) en zet in <code>sshd_config</code>:
-      <code>HostCertificate /etc/ssh/ssh_host_ed25519_key-cert.pub</code>. Daarna <code>systemctl reload sshd</code>.</p>
+      <code>HostCertificate /etc/ssh/ssh_host_ed25519_key-cert.pub</code>. Daarna <code>systemctl reload sshd</code>.
+      Wil je op deze server ook met je gebruikerscertificaat inloggen, volg dan ook <a href="#vertrouwen">Vertrouwen instellen</a> (op servers).</p>
   <?php endif; ?>
 </div>
 <?php endif; ?>
 
 <div class="card" id="user">
-  <h2>Gebruikerscertificaat</h2>
+  <h2>Nieuw gebruikerscertificaat maken</h2>
   <form method="post" action="/ssh/user"><?= csrf_field() ?>
     <label>Publieke sleutel <span class="hint">inhoud van ~/.ssh/id_ed25519.pub (nooit de privésleutel)</span></label>
     <textarea name="public_key" class="mono" rows="3" required placeholder="ssh-ed25519 AAAAC3Nza… jij@laptop"><?= e(($f['type'] ?? '') === 'user' ? $f['public_key'] : '') ?></textarea>
@@ -53,7 +54,7 @@ $fqdn = $s['fqdn']; $dom = preg_replace('/^[^.]+\./', '', $fqdn); ?>
 
 <?php if ($admin): ?>
 <div class="card" id="host">
-  <h2>Hostcertificaat</h2>
+  <h2>Nieuw hostcertificaat maken</h2>
   <form method="post" action="/ssh/host"><?= csrf_field() ?>
     <label>Publieke hostsleutel <span class="hint">/etc/ssh/ssh_host_ed25519_key.pub van de server</span></label>
     <textarea name="public_key" class="mono" rows="3" required placeholder="ssh-ed25519 AAAAC3Nza… root@server"><?= e(($f['type'] ?? '') === 'host' ? $f['public_key'] : '') ?></textarea>
@@ -70,7 +71,7 @@ $fqdn = $s['fqdn']; $dom = preg_replace('/^[^.]+\./', '', $fqdn); ?>
 <?php endif; ?>
 
 <div class="card" id="instellen">
-  <h2>Vertrouwen instellen</h2>
+  <h2 id="vertrouwen">Vertrouwen instellen</h2>
   <h3>Op servers: gebruikerscertificaten accepteren</h3>
   <pre id="ssh-srv">curl -fsSL https://<?= e($fqdn) ?>/ssh/user_ca.pub -o /etc/ssh/rzpki_user_ca.pub
 echo 'TrustedUserCAKeys /etc/ssh/rzpki_user_ca.pub' &gt; /etc/ssh/sshd_config.d/50-rzpki.conf
