@@ -63,8 +63,11 @@ status_write() { # state step msg
 step() { log "==> $*"; status_write running "$*"; }
 finish() { # state msg
   status_write "$1" "" "$2"
-  jq -c . "$STATE/status.json" >> "$STATE/history.jsonl"; chmod 644 "$STATE/history.jsonl"
+  jq -c . "$STATE/status.json" >> "$STATE/history.jsonl"
   tail -n 200 "$STATE/history.jsonl" > "$STATE/history.tmp" && mv "$STATE/history.tmp" "$STATE/history.jsonl"
+  # pas na het vervangen: door umask 027 is het nieuwe bestand anders alleen voor root leesbaar,
+  # en ziet de agent (portal) geen geschiedenis ("nog geen backup")
+  chmod 644 "$STATE/history.jsonl"
   log "Klaar: $1 ${2:-}"
   ls -1t "$STATE"/log/*.log 2>/dev/null | tail -n +101 | xargs -r rm -f
 }
