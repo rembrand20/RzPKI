@@ -285,6 +285,13 @@ Wat een run doet:
 Menu **SSH**. Een beheerder zet eerst de SSH-CA aan. step-ca maakt dan twee SSH-sleutels in de intermediate-container: één voor gebruikers en één voor hosts. Die sleutels gaan mee in de backup.
 
 - **Gebruikerscertificaat**: plak je publieke sleutel, of gebruik `rzpki ssh login`. Je krijgt een certificaat dat standaard 16 uur geldig is, voor je eigen gebruikersnaam als principal. Beheerders mogen andere principals opgeven (bijv. `root`). Geen `authorized_keys` meer nodig.
+- **Op een Mac**: download de CLI met curl (niet via de browser, anders blokkeert macOS het onbekende programma):
+  ```bash
+  sudo curl -fsSL https://pki.thuis.lan/downloads/rzpki-darwin-arm64 -o /usr/local/bin/rzpki   # Intel: rzpki-darwin-amd64
+  sudo chmod +x /usr/local/bin/rzpki
+  rzpki config --server https://pki.thuis.lan --token rzp_...
+  rzpki ssh login
+  ```
 - **Hostcertificaat** (alleen beheerders): `sudo rzpki ssh host --install` op de server. Dit maakt het certificaat en zet `HostCertificate` en `TrustedUserCAKeys` in `/etc/ssh/sshd_config.d/50-rzpki.conf`. Daarna controleert het met `sshd -t` en herlaadt sshd.
 - **Clients**: `rzpki ssh trust` zet `@cert-authority *.thuis.lan …` in `known_hosts`. Geen "fingerprint ja/nee"-vraag meer.
 - Publiek: `/ssh/user_ca.pub` en `/ssh/host_ca.pub`.

@@ -139,7 +139,7 @@ fi
 gobuild agent rzpki-agent linux "$(go env GOARCH 2>/dev/null || echo amd64)"
 install -o "$SVC_USER" -g "$SVC_USER" -m 755 "$GOWORK/out/rzpki-agent" "$HOME_SVC/.local/bin/rzpki-agent"
 DL="$HOME_SVC/.local/share/rzpki/downloads"
-for t in linux/amd64 linux/arm64 windows/amd64; do
+for t in linux/amd64 linux/arm64 windows/amd64 darwin/arm64 darwin/amd64; do
   os=${t%/*}; arch=${t#*/}; ext=""; [[ $os == windows ]] && ext=".exe"
   gobuild cli "rzpki-$os-$arch$ext" "$os" "$arch"
   install -m 644 "$GOWORK/out/rzpki-$os-$arch$ext" "$DL/"
